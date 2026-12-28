@@ -2,8 +2,8 @@
 
 ### Big AI models on the small PC you already own. No graphics card.
 
-A 20-billion-parameter model, chatting at about **8 tokens a second** on a mini PC with a 4-core laptop processor
-from 2018. conTensorCPU gets more out of that processor and its memory: it changes **how the model is read and
+A 20-billion-parameter model, writing at **up to about 10 tokens a second** in 4-bit mode on a mini PC with a
+4-core laptop processor from 2018, and about 8 with the chat's default settings. conTensorCPU gets more out of that processor and its memory: it changes **how the model is read and
 computed**, not the model.
 
 - **Keep your model.** No converting, no retraining.
@@ -13,16 +13,30 @@ computed**, not the model.
 
 ## The numbers
 
-Measured with gpt-oss 20B on an Intel NUC8i5 (i5-8259U, 32 GB DDR4-2133, Windows):
+Measured with gpt-oss 20B on an Intel NUC8i5 (i5-8259U, 32 GB DDR4-2133, Windows).
+
+### Pick your speed
+
+| Mode | Speed (10-task average) | Same next word as full precision |
+|---|---|---|
+| Full precision (default) | 7.7 tokens/s | 99.6% on a repeat run |
+| 8-bit (optional) | 8.8 tokens/s, +13% | 99.0% |
+| 4-bit (optional) | **9.5 tokens/s, +23%** (typical task about 10) | 94.3% |
+
+8-bit and 4-bit shrink only the numbers used to look back over the chat, in memory. Your model file is not changed.
+They do change some answers, so they are off unless you switch them on (`ATE_ATTN_BITS=8` or `4`). In this test all
+three modes got 3 of 4 code edits exactly right. It used 8 threads and no read-ahead, not the chat's settings.
+
+### What single speed-ups do
 
 | | Before | With conTensorCPU |
 |---|---|---|
 | **Long chats** (writing speed with 4,096 words of history) | 4.76 tokens/s | **6.26 tokens/s, +32%** |
 | **Long prompts** (reading a 2,048-word prompt) | 22.5 words/s | **31.1 words/s, about 1.4 times** |
 
-Each row measures one speed-up on its own. The long-chat one makes no real difference to a fresh, empty chat. With
-the chat's default settings, all of them on, it wrote 8.2 to 8.4 tokens a second. How each test was run:
-[docs/PHASE2.md](docs/PHASE2.md).
+Each row is an earlier test of one speed-up on its own, so these speeds are lower than the ones above. The long-chat
+one makes no real difference to a fresh, empty chat. With the chat's default settings it wrote 8.2 to 8.4 tokens a
+second. How each test was run: [docs/PHASE2.md](docs/PHASE2.md).
 
 ## How it works
 
@@ -76,7 +90,7 @@ OpenAI-style API at the same address (not tested here).
 This is an early project, tested on one PC.
 
 - One speed-up scores unlikely words only roughly. Switch it off with `ATE_SHORTCUT=0`.
-- An optional 4-bit mode (off by default) was 23% faster in a 10-task test, but changes answers more often.
+- The 8-bit and 4-bit modes were tested on only ten tasks. Longer chats and harder reasoning are not measured.
 - Qwen and Gemma support is the newest change and only part of the test set has been run on it. No speed has been
   measured for them.
 - There is no ready-made download yet.
