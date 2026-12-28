@@ -70,6 +70,10 @@ mkdir -p "$pkg/report"
 cp "$BUILD/bin/model-report.exe" "$pkg/report/ate-model-report.exe"
 x86_64-w64-mingw32-strip "$pkg/report/ate-model-report.exe"
 awk '{printf "%s\r\n", $0}' "$ROOT/scripts/windows/run-report.bat" > "$pkg/report/run-report.bat"
+# every package carries the licences of what is in it
+for p in bench chat check prompt speed compare report; do
+  sh "$ROOT/scripts/package_licences.sh" "$DIR" "$p" | awk '{sub(/\r$/, ""); printf "%s\r\n", $0}' > "$pkg/$p/LICENSES.txt"
+done
 for p in bench chat check prompt speed compare report; do (cd "$pkg/$p" && rm -f "$DIST/ate-$p.zip" && zip -q "$DIST/ate-$p.zip" *); done
 rm -rf "$pkg"
 ls -l "$DIST/ate-bench.zip" "$DIST/ate-chat.zip" "$DIST/ate-check.zip" "$DIST/ate-prompt.zip" "$DIST/ate-speed.zip" "$DIST/ate-compare.zip" "$DIST/ate-report.zip"
