@@ -4,7 +4,7 @@ Speed-ups for running large mixture-of-experts models on the processor of a smal
 Built as a patch on [llama.cpp](https://github.com/ggml-org/llama.cpp).
 
 **Status: early.** Measured on one PC (Intel NUC8i5, i5-8259U, 32 GB DDR4-2133, Windows) with gpt-oss 20B.
-There is no ready-made download yet, and it does not plug into Ollama yet.
+There is no ready-made download yet.
 
 ## What it does
 
@@ -76,6 +76,11 @@ Set these before starting the chat.
 | `ATE_ENGLISH=1` | off | Skip words in other scripts. |
 | `ATE_ATTN_BITS=4` | off | Faster, but changes answers (`start-chat-4bit.bat`). |
 | `ATE_SHORTCUT_BITS=1` | off | Experimental rougher first score. Not accurate enough so far. |
+
+## Ollama
+
+A version that runs inside your own Ollama (chat window, `ollama run` and API) is built and waiting for its first
+Windows test. It is not in this repository yet; it will be added after that test.
 
 ## Testing
 
