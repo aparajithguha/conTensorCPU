@@ -1,50 +1,60 @@
 # conTensorCPU
 
-Speed-ups for running large mixture-of-experts models on the processor of a small PC, with no graphics card.
-Built as a patch on [llama.cpp](https://github.com/ggml-org/llama.cpp).
+### Big AI models on the small PC you already own. No graphics card.
 
-**Status: early.** Measured on one PC (Intel NUC8i5, i5-8259U, 32 GB DDR4-2133, Windows) with gpt-oss 20B.
-There is no ready-made download yet.
+A 20-billion-parameter model, chatting at about **8 tokens a second** on a mini PC with a 4-core laptop processor
+from 2018. conTensorCPU gets more out of that processor and its memory: it changes **how the model is read and
+computed**, not the model.
 
-## What it does
+- **Keep your model.** No converting, no retraining.
+- **Keep your data.** Everything runs on your own machine.
+- **Keep your hardware.** An AVX2 processor and enough memory for the model.
+- **Free and open.** MIT licence, built on [llama.cpp](https://github.com/ggml-org/llama.cpp).
 
-The model file is not converted. The engine changes how the processor reads it:
+## The numbers
 
-- **Chat-history reading:** faster math for looking back over long conversations.
-- **Packing:** some weight tables are read from memory in fewer bytes, with the same numbers.
-- **Word-list shortcut:** every word gets a rough score first, and only the best 4,000 are scored in full.
-- **Grouped expert math:** experts take several words at once while a prompt is read (gpt-oss only).
-- **Read-ahead:** asks memory for data early.
+Measured with gpt-oss 20B on an Intel NUC8i5 (i5-8259U, 32 GB DDR4-2133, Windows):
 
-## Measured so far (gpt-oss 20B on the NUC)
-
-| What was measured | Before | After |
+| | Before | With conTensorCPU |
 |---|---|---|
-| Writing speed with 4,096 words of history (llama-bench, long-history change only) | 4.76 tokens/s | 6.26 tokens/s |
-| Reading a 2,048-word prompt (grouped expert math only, same top word at 256 of 256 places) | 22.5 words/s | 31.1 words/s |
-| Writing speed with an empty history (long-history change only) | 6.43 tokens/s | 6.48 tokens/s (no real change) |
+| **Long chats** (writing speed with 4,096 words of history) | 4.76 tokens/s | **6.26 tokens/s, +32%** |
+| **Long prompts** (reading a 2,048-word prompt) | 22.5 words/s | **31.1 words/s, about 1.4 times** |
 
-In the chat, with its default settings, it wrote about 8.2 to 8.4 tokens/s. Details and limits of each test are in
+Each row measures one speed-up on its own. The long-chat one makes no real difference to a fresh, empty chat. With
+the chat's default settings, all of them on, it wrote 8.2 to 8.4 tokens a second. How each test was run:
 [docs/PHASE2.md](docs/PHASE2.md).
 
-Not everything gives identical scores. The word-list shortcut scores less likely words only roughly. An optional
-4-bit attention mode (off by default) was 23% faster in a 10-task test but picked a different next word more often.
+## How it works
 
-## Which models
+A model writes one word at a time. conTensorCPU saves time at each step of that work.
 
-| Model | State |
+```mermaid
+flowchart TD
+    M[("Your model file<br/>unchanged")] --> R["Read it smarter<br/><b>some tables in fewer bytes, fetched early</b>"]
+    Q["Your question"] --> A
+    R --> A["1. Look back over the chat<br/><b>faster math for long history</b>"]
+    A --> B["2. Ask a few experts inside the model<br/><b>several words at once while reading (gpt-oss)</b>"]
+    B --> C["3. Score every word it knows<br/><b>quick rough pass, then the best 4,000 in full</b>"]
+    C --> W["Next word"]
+    W -- "repeat" --> A
+```
+
+## Models
+
+| Model | Where it stands |
 |---|---|
-| gpt-oss 20B | Run on real weights on the NUC. |
-| Qwen 3.6 35B (mixture of experts) | Some speed-ups switch on. Checked only on a small random stand-in model. |
-| Gemma 4 26B (mixture of experts) | Some speed-ups switch on. Checked only on a small random stand-in model. |
+| **gpt-oss 20B** | Running on real hardware |
+| **Qwen 3.6 35B** | Early support, tried only on a small stand-in model |
+| **Gemma 4 26B** | Early support, tried only on a small stand-in model |
 
-No speed has been measured for Qwen or Gemma. Their support is the newest change and only part of the test set
-has been run on it.
+## Coming next: inside your own Ollama
 
-## How to use it (Windows)
+Use it from Ollama's chat window, `ollama run` and the API you already use. It is built and waiting for its first
+Windows test; it will appear here after that.
 
-The programs are built from source. The build has been done on a Mac, using the mingw-w64 cross-compiler, cmake,
-zip and git.
+## Try it today (Windows)
+
+Build on a Mac with the mingw-w64 cross-compiler, cmake, zip and git:
 
 ```bash
 sh scripts/fetch_llama.sh --ui
@@ -54,16 +64,25 @@ sh scripts/fetch_llama.sh --ui
 sh scripts/build_llama_win.sh
 ```
 
-Then copy `dist/ate-chat.zip` to the Windows PC, unzip it, and double-click `start-chat.bat`. Open
-http://127.0.0.1:8080 in a browser to chat. The server is llama.cpp's, so it also offers an OpenAI-style API at
-the same address (not tested here).
+Copy `dist/ate-chat.zip` to your PC, unzip it and double-click `start-chat.bat`. Then open
+http://127.0.0.1:8080 and chat.
 
-`start-chat.bat` looks for the gpt-oss 20B file that Ollama downloads. To use another model, drag its `.gguf`
-file onto `start-chat.bat`. The PC needs a processor with AVX2 and enough memory to hold the model.
+It looks for the gpt-oss 20B file that Ollama downloads; to use another model, drag its `.gguf` file onto
+`start-chat.bat`. `ate-report.zip` tells you which speed-ups fit each model you have. The server also offers an
+OpenAI-style API at the same address (not tested here).
 
-`ate-report.zip` tells you which speed-ups apply to each model you already have, without loading it.
+## Good to know
 
-### Switches
+This is an early project, tested on one PC.
+
+- One speed-up scores unlikely words only roughly. Switch it off with `ATE_SHORTCUT=0`.
+- An optional 4-bit mode (off by default) was 23% faster in a 10-task test, but changes answers more often.
+- Qwen and Gemma support is the newest change and only part of the test set has been run on it. No speed has been
+  measured for them.
+- There is no ready-made download yet.
+
+<details>
+<summary><b>Switches</b></summary>
 
 Set these before starting the chat.
 
@@ -77,12 +96,10 @@ Set these before starting the chat.
 | `ATE_ATTN_BITS=4` | off | Faster, but changes answers (`start-chat-4bit.bat`). |
 | `ATE_SHORTCUT_BITS=1` | off | Experimental rougher first score. Not accurate enough so far. |
 
-## Ollama
+</details>
 
-A version that runs inside your own Ollama (chat window, `ollama run` and API) is built and waiting for its first
-Windows test. It is not in this repository yet; it will be added after that test.
-
-## Testing
+<details>
+<summary><b>Testing and measuring tools</b></summary>
 
 The tests compare the patched engine with itself on small random models. They need an AVX2 machine, or Apple
 silicon with Rosetta, plus cmake and Python with numpy.
@@ -95,8 +112,6 @@ sh scripts/fetch_llama.sh
 sh tests/llama/run.sh
 ```
 
-## Measuring tools
-
 The repository also has the hardware profiler and math checks the work started from (C++20):
 
 ```bash
@@ -108,6 +123,8 @@ cmake -S . -B build && cmake --build build -j8 && ctest --test-dir build --outpu
 ```
 
 See [docs/PHASE0.md](docs/PHASE0.md) and [docs/PHASE1.md](docs/PHASE1.md).
+
+</details>
 
 ## Credits and licence
 
