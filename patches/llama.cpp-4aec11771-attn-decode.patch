@@ -1,0 +1,2041 @@
+diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
+index 24f11e8..7521836 100644
+--- a/ggml/src/ggml-cpu/CMakeLists.txt
++++ b/ggml/src/ggml-cpu/CMakeLists.txt
+@@ -56,6 +56,10 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
+         ggml-cpu/vec.cpp
+         ggml-cpu/ops.h
+         ggml-cpu/ops.cpp
++        ggml-cpu/ate/attn_decode.cpp
++        ggml-cpu/ate/gemv_bf16.cpp
++        ggml-cpu/ate/bf16_pack.cpp
++        ggml-cpu/ate/ate_hooks.cpp
+         )
+ 
+     target_compile_features(${GGML_CPU_NAME} PRIVATE c_std_11 cxx_std_17)
+diff --git a/ggml/src/ggml-cpu/arch/x86/repack.cpp b/ggml/src/ggml-cpu/arch/x86/repack.cpp
+index b048e38..e8416d3 100644
+--- a/ggml/src/ggml-cpu/arch/x86/repack.cpp
++++ b/ggml/src/ggml-cpu/arch/x86/repack.cpp
+@@ -17,6 +17,7 @@
+ 
+ #define GGML_CPU_CLANG_WORKAROUND
+ #include "../../repack.h"
++#include "../../ate/bf16_pack.hpp" // ATE: read-ahead
+ 
+ #if defined(__GNUC__)
+ #pragma GCC diagnostic ignored "-Woverlength-strings"
+@@ -537,6 +538,7 @@ static void gemv_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t
+     const __m256i m4b = _mm256_set1_epi8(0x0F);
+ 
+     int64_t b_nb = n / 32;
++    const int ahead = ate::read_ahead; // ATE
+ 
+     const block_tx8  * b_ptr_start = (const block_tx8  *)vx;
+     const block_q8_0 * a_ptr_start = (const block_q8_0 *)vy;
+@@ -557,6 +559,11 @@ static void gemv_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t
+             __m256 acc_row = _mm256_setzero_ps();
+ 
+             for (int64_t b = 0; b < nb; b++) {
++                if (ahead) { // ATE: a block is 136 bytes, so up to three cache lines
++                    ate::ask_ahead(b_ptr + b, ahead);
++                    ate::ask_ahead(b_ptr + b, ahead + 64);
++                    ate::ask_ahead(b_ptr + b, ahead + 128);
++                }
+                 // Load 8 blocks of 32 interleaved as 8 bytes (B0 - B7)
+                 const __m256i rhs_raw_vec_0123_0 = _mm256_loadu_si256((const __m256i *)(b_ptr[b].qs));
+                 const __m256i rhs_raw_vec_4567_0 = _mm256_loadu_si256((const __m256i *)(b_ptr[b].qs) + 1);
+diff --git a/ggml/src/ggml-cpu/ate/ate_hooks.cpp b/ggml/src/ggml-cpu/ate/ate_hooks.cpp
+new file mode 100644
+index 0000000..d87c839
+--- /dev/null
++++ b/ggml/src/ggml-cpu/ate/ate_hooks.cpp
+@@ -0,0 +1,720 @@
++#include "ate_hooks.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <unordered_map>
++#include <vector>
++
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#define PSAPI_VERSION 2
++#include <windows.h>
++#include <psapi.h>
++#endif
++
++#include "../ggml-cpu-impl.h"
++#include "ggml.h"
++#include "ggml-cpu.h"
++#include "bf16_pack.hpp"
++#include "gemv_bf16.hpp"
++
++namespace {
++
++bool env_is(const char * name, char value) {
++    const char * v = getenv(name);
++    return v && v[0] == value;
++}
++
++enum { CAT_TABLE, CAT_ATTN_W, CAT_EXPERTS, CAT_HISTORY, CAT_OTHER, N_CAT };
++const char * const CAT_NAME[N_CAT] = { "final word table", "attention weights", "experts",
++                                       "looking back over the chat", "everything else" };
++
++// --- the word table: rows left out, and the first look --------------------------------------------
++
++constexpr int N_SAMPLE = 8;  // few values, to notice other weights at the same address
++
++struct WordTable {
++    const void * data;
++    int64_t n_col = 0, n_row = 0, shortlist = 0;
++    ggml_type type = GGML_TYPE_BF16;   // how the table is stored
++    ggml_type look = GGML_TYPE_Q4_0;   // the rough copy used for the first look
++    std::vector<uint8_t> keep;  // n_row flags; empty when every row is scored
++    std::vector<int32_t> kept;  // the rows to score, ascending
++    std::vector<uint16_t> sample;
++    mutable std::vector<uint8_t> copy;  // rough copy of the kept rows, filled by the first step
++    mutable std::atomic<bool> ready{false};
++};
++
++constexpr float SKIPPED = -1e10f;  // a score no sampler will pick, still a finite number
++constexpr int N_TABLE = 4;
++
++// Read by every thread at every step without a lock. An entry is never freed once published.
++std::atomic<const WordTable *> g_table[N_TABLE];
++
++const WordTable * find_table(const void * data, int64_t n_col, int64_t n_row) {
++    for (const auto & slot : g_table) {
++        const WordTable * t = slot.load(std::memory_order_acquire);
++        if (t && t->data == data && t->n_col == n_col && t->n_row == n_row) {
++            return t;
++        }
++    }
++    return nullptr;
++}
++
++// this thread's share of the rows that are left out
++void fill_skipped(const WordTable & f, float * y, int ith, int nth) {
++    for (int64_t r = f.n_row * ith / nth; r < f.n_row * (ith + 1) / nth; ++r) {
++        if (!f.keep[r]) {
++            y[r] = SKIPPED;
++        }
++    }
++}
++
++// --- packed copies of the large weight tables ---------------------------------------------------
++
++struct PackedTensor {
++    std::vector<uint16_t> sample;  // a few original values, to notice other weights at the same address
++    int64_t n_col = 0, n_row = 0, piece_rows = 0;
++    std::vector<ate::PackedBf16> piece;  // consecutive rows, packed and multiplied by one thread each
++    const WordTable * filter = nullptr;  // if set, only its rows are in the pieces, in its order
++    double bytes = 0;
++    std::atomic<bool> ready{false};
++};
++
++bool same_weights(const PackedTensor & p, const uint16_t * w, int64_t n_col, int64_t n_row) {
++    if (p.n_col != n_col || p.n_row != n_row) {
++        return false;
++    }
++    const int64_t step = n_col * n_row / N_SAMPLE;
++    for (int i = 0; i < N_SAMPLE; ++i) {
++        if (p.sample[i] != w[i * step]) {
++            return false;
++        }
++    }
++    return true;
++}
++
++// The entry for these weights, filled by the first graph that uses it. Only thread 0 calls this: a lock
++// that every thread had to take at every step would make them queue.
++PackedTensor * packed_entry(const uint16_t * w, int64_t n_col, int64_t n_row, int nth, const WordTable * filter) {
++    static std::mutex mutex;
++    static std::unordered_map<const void *, std::shared_ptr<PackedTensor>> all;
++    const std::lock_guard<std::mutex> lock(mutex);
++    std::shared_ptr<PackedTensor> & slot = all[w];
++    if (!slot || slot->filter != filter || !same_weights(*slot, w, n_col, n_row)) {
++        slot = std::make_shared<PackedTensor>();
++        slot->n_col = n_col;
++        slot->n_row = n_row;
++        slot->filter = filter;
++        const int64_t n_packed = filter ? (int64_t) filter->kept.size() : n_row;
++        for (int i = 0; i < N_SAMPLE; ++i) {
++            slot->sample.push_back(w[i * (n_col * n_row / N_SAMPLE)]);
++        }
++        const int64_t n_piece = std::min<int64_t>(std::max<int64_t>(1, n_packed / 4), nth * 16);
++        slot->piece_rows = ((n_packed + n_piece - 1) / n_piece + 3) & ~(int64_t) 3;
++        slot->piece.resize((n_packed + slot->piece_rows - 1) / slot->piece_rows);
++    }
++    return slot.get();
++}
++
++// what thread 0 tells the timer about the step it just ran
++const struct ggml_tensor * g_packed_node = nullptr;
++double  g_packed_bytes = 0;
++int64_t g_pack_us = 0;  // time spent packing, which happens once and is not part of a word
++
++// One F32 vector times a packed copy of the weights. The copy is made on first use.
++void packed_mul(const struct ggml_compute_params * params, struct ggml_tensor * dst, const WordTable * filter) {
++    const struct ggml_tensor * w = dst->src[0];
++    const uint16_t * data = (const uint16_t *) w->data;
++    const float * x = (const float *) dst->src[1]->data;
++    float * y = (float *) dst->data;
++    const int64_t n_col = w->ne[0], n_row = w->ne[1];
++
++    // thread 0 looks the copy up and hands it to the others through the step's shared work buffer
++    GGML_ASSERT(params->wsize >= sizeof(PackedTensor *));
++    PackedTensor ** shared = (PackedTensor **) params->wdata;
++    if (params->ith == 0) {
++        *shared = packed_entry(data, n_col, n_row, params->nth, filter);
++        ggml_threadpool_chunk_set(params->threadpool, params->nth);
++    }
++    ggml_barrier(params->threadpool);
++
++    PackedTensor * const p = *shared;
++    const int n_piece = (int) p->piece.size();
++
++    if (!p->ready.load()) {
++        const int64_t t0 = ggml_time_us();
++        for (int c = params->ith; c < n_piece; c = ggml_threadpool_chunk_add(params->threadpool, 1)) {
++            const int64_t first = c * p->piece_rows;
++            if (!filter) {
++                p->piece[c] = ate::bf16_pack(data + first * n_col, std::min(p->piece_rows, n_row - first), n_col);
++                continue;
++            }
++            // only the kept rows, next to each other, so that reading them skips nothing
++            const int64_t rows = std::min<int64_t>(p->piece_rows, (int64_t) filter->kept.size() - first);
++            std::vector<uint16_t> together(rows * n_col);
++            for (int64_t i = 0; i < rows; ++i) {
++                memcpy(&together[i * n_col], data + filter->kept[first + i] * n_col, n_col * sizeof(uint16_t));
++            }
++            p->piece[c] = ate::bf16_pack(together.data(), rows, n_col);
++        }
++        ggml_barrier(params->threadpool);
++        if (params->ith == 0) {
++            for (const ate::PackedBf16 & piece : p->piece) {
++                p->bytes += piece.bytes();
++            }
++            ggml_threadpool_chunk_set(params->threadpool, params->nth);
++            p->ready.store(true);
++            g_pack_us += ggml_time_us() - t0;
++        }
++        ggml_barrier(params->threadpool);
++    }
++
++    if (params->ith == 0) {
++        static bool said = false;
++        if (!said) {
++            said = true;
++            fprintf(stderr, "ATE: packed weights active\n");
++        }
++        g_packed_node = dst;
++        g_packed_bytes = p->bytes;
++    }
++
++    for (int c = params->ith; c < n_piece; c = ggml_threadpool_chunk_add(params->threadpool, 1)) {
++        if (!filter) {
++            ate::bf16_packed_gemv(p->piece[c], x, y + c * p->piece_rows, 0, p->piece[c].n_row);
++            continue;
++        }
++        static thread_local std::vector<float> scores;
++        scores.resize(p->piece[c].n_row);
++        ate::bf16_packed_gemv(p->piece[c], x, scores.data(), 0, p->piece[c].n_row);
++        for (int64_t i = 0; i < p->piece[c].n_row; ++i) {
++            y[filter->kept[c * p->piece_rows + i]] = scores[i];
++        }
++    }
++    if (filter) {
++        fill_skipped(*filter, y, params->ith, params->nth);
++    }
++}
++
++// One F32 vector times the word table: a rough score for every kept row from the small copy, then the
++// exact score for the best ones. Uses ggml's own dot products.
++void shortlist_mul(const struct ggml_compute_params * params, struct ggml_tensor * dst, const WordTable & t) {
++    const struct ggml_tensor * w = dst->src[0];
++    const char * data = (const char *) w->data;
++    const float * x = (const float *) dst->src[1]->data;
++    float * y = (float *) dst->data;
++    const int64_t n_col = w->ne[0];
++    const int64_t n_work = (int64_t) t.kept.size();
++    const size_t full_bytes = ggml_row_size(t.type, n_col);
++    const size_t row_bytes = ggml_row_size(t.look, n_col);
++    const struct ggml_type_traits_cpu * rough_dot = ggml_get_type_traits_cpu(t.look);
++    const struct ggml_type_traits_cpu * rough_x = ggml_get_type_traits_cpu(rough_dot->vec_dot_type);
++    const struct ggml_type_traits_cpu * full_dot = ggml_get_type_traits_cpu(t.type);
++
++    const int64_t chunk = std::max<int64_t>(4, (n_work / (params->nth * 16) + 3) & ~(int64_t) 3);
++    const int n_chunk = (int) ((n_work + chunk - 1) / chunk);
++    // every thread runs this: all rows of work are shared out in chunks, and all wait at the end
++    const auto for_rows = [&](const auto & run) {
++        if (params->ith == 0) {
++            ggml_threadpool_chunk_set(params->threadpool, params->nth);
++        }
++        ggml_barrier(params->threadpool);
++        for (int c = params->ith; c < n_chunk; c = ggml_threadpool_chunk_add(params->threadpool, 1)) {
++            run(c * chunk, std::min<int64_t>((c + 1) * chunk, n_work));
++        }
++        ggml_barrier(params->threadpool);
++    };
++
++    if (!t.ready.load()) {
++        const int64_t t0 = ggml_time_us();
++        std::vector<float> row(n_col);
++        for_rows([&](int64_t first, int64_t end) {
++            for (int64_t k = first; k < end; ++k) {
++                ggml_get_type_traits(t.type)->to_float(data + t.kept[k] * full_bytes, row.data(), n_col);
++                ggml_quantize_chunk(t.look, row.data(), t.copy.data() + k * row_bytes, 0, 1, n_col, nullptr);
++            }
++        });
++        if (params->ith == 0) {
++            t.ready.store(true);
++            g_pack_us += ggml_time_us() - t0;
++        }
++        ggml_barrier(params->threadpool);
++    }
++
++    static thread_local std::vector<uint8_t> x8;
++    x8.resize(ggml_row_size(rough_dot->vec_dot_type, n_col));
++    rough_x->from_float(x, x8.data(), n_col);
++
++    for_rows([&](int64_t first, int64_t end) {
++        const int ahead = ate::read_ahead;
++        for (int64_t k = first; k < end; ++k) {
++            if (ahead) {
++                const uint8_t * row = t.copy.data() + k * row_bytes;
++                for (size_t b = 0; b < row_bytes; b += 64) {
++                    ate::ask_ahead(row + b, ahead);
++                }
++            }
++            rough_dot->vec_dot((int) n_col, &y[t.kept[k]], 0, t.copy.data() + k * row_bytes, 0, x8.data(), 0, 1);
++        }
++    });
++
++    // thread 0 finds the rough score that the last row of the shortlist has
++    GGML_ASSERT(params->wsize >= sizeof(float));
++    float * threshold = (float *) params->wdata;
++    if (params->ith == 0) {
++        static thread_local std::vector<float> rough;
++        rough.resize(n_work);
++        for (int64_t k = 0; k < n_work; ++k) {
++            rough[k] = y[t.kept[k]];
++        }
++        std::nth_element(rough.begin(), rough.begin() + (t.shortlist - 1), rough.end(), [](float a, float b) { return a > b; });
++        *threshold = rough[t.shortlist - 1];
++
++        static bool said = false;
++        if (!said) {
++            said = true;
++            fprintf(stderr, "ATE: word shortcut active: %d-bit first look, best %lld of %lld scored in full (%s table)\n",
++                    t.look == GGML_TYPE_Q1_0 ? 1 : 4, (long long) t.shortlist, (long long) n_work, ggml_type_name(t.type));
++        }
++        g_packed_node = dst;  // for the timer
++        g_packed_bytes = (double) n_work * row_bytes + (double) t.shortlist * full_bytes;
++    }
++
++    // the vector as the table's own dot product wants it (BF16 has its own kernel, which takes F32)
++    static thread_local std::vector<uint8_t> xq;
++    if (t.type != GGML_TYPE_BF16) {
++        const struct ggml_type_traits_cpu * full_x = ggml_get_type_traits_cpu(full_dot->vec_dot_type);
++        xq.resize(ggml_row_size(full_dot->vec_dot_type, n_col));
++        full_x->from_float(x, xq.data(), n_col);
++    }
++
++    for_rows([&](int64_t first, int64_t end) {
++        const float low = *threshold;
++        for (int64_t k = first; k < end;) {
++            const int64_t r = t.kept[k];
++            if (!(y[r] >= low)) {
++                ++k;
++                continue;
++            }
++            int64_t len = 1;  // listed rows next to each other are scored together
++            while (k + len < end && t.kept[k + len] == r + len && y[r + len] >= low) {
++                ++len;
++            }
++            if (t.type == GGML_TYPE_BF16) {
++                ate::gemv_bf16((const uint16_t *) data, w->nb[1] / sizeof(ggml_bf16_t), x, y, n_col, r, r + len);
++            } else {
++                for (int64_t i = r; i < r + len; ++i) {
++                    full_dot->vec_dot((int) n_col, &y[i], 0, data + i * full_bytes, 0, xq.data(), 0, 1);
++                }
++            }
++            k += len;
++        }
++    });
++
++    if (!t.keep.empty()) {
++        fill_skipped(t, y, params->ith, params->nth);
++    }
++}
++
++// --- 8-bit or 4-bit copies of the attention weights (changes answers; off unless chosen) ----------
++
++int g_attn_bits = [] {
++    const char * v = getenv("ATE_ATTN_BITS");
++    return v ? atoi(v) : 0;
++}();
++
++struct SmallTensor {
++    std::vector<uint16_t> sample;  // to notice other weights at the same address
++    int64_t n_col = 0, n_row = 0;
++    size_t row_bytes = 0;
++    std::vector<uint8_t> data;
++    std::atomic<bool> ready{false};
++};
++
++// Only thread 0 calls this.
++SmallTensor * small_entry(const uint16_t * w, int64_t n_col, int64_t n_row, enum ggml_type type) {
++    static std::mutex mutex;
++    static std::map<std::pair<const void *, int>, std::shared_ptr<SmallTensor>> all;
++    const std::lock_guard<std::mutex> lock(mutex);
++    std::shared_ptr<SmallTensor> & slot = all[{w, (int) type}];
++    const int64_t step = n_col * n_row / N_SAMPLE;
++    bool same = slot && slot->n_col == n_col && slot->n_row == n_row;
++    for (int i = 0; same && i < N_SAMPLE; ++i) {
++        same = slot->sample[i] == w[i * step];
++    }
++    if (!same) {
++        slot = std::make_shared<SmallTensor>();
++        slot->n_col = n_col;
++        slot->n_row = n_row;
++        slot->row_bytes = ggml_row_size(type, n_col);
++        slot->data.resize(n_row * slot->row_bytes);
++        for (int i = 0; i < N_SAMPLE; ++i) {
++            slot->sample.push_back(w[i * step]);
++        }
++    }
++    return slot.get();
++}
++
++// F32 vectors times an 8-bit or 4-bit copy of the weights, with llama.cpp's own dot products: the same
++// arithmetic it uses for a model file stored that way (the vectors are rounded to 8 bits).
++void small_mul(const struct ggml_compute_params * params, struct ggml_tensor * dst, enum ggml_type type) {
++    const struct ggml_tensor * w = dst->src[0];
++    const struct ggml_tensor * x = dst->src[1];
++    const uint16_t * data = (const uint16_t *) w->data;
++    const int64_t n_col = w->ne[0], n_row = w->ne[1], n_vec = x->ne[1];
++    const struct ggml_type_traits_cpu * q = ggml_get_type_traits_cpu(type);
++    const struct ggml_type_traits_cpu * q8 = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
++    const size_t x_bytes = ggml_row_size(GGML_TYPE_Q8_0, n_col);
++
++    // work buffer of the step: the copy's address, then the rounded vectors
++    GGML_ASSERT(params->wsize >= 64 + n_vec * x_bytes);
++    SmallTensor ** shared = (SmallTensor **) params->wdata;
++    uint8_t * x8 = (uint8_t *) params->wdata + 64;
++    if (params->ith == 0) {
++        *shared = small_entry(data, n_col, n_row, type);
++        ggml_threadpool_chunk_set(params->threadpool, params->nth);
++    }
++    ggml_barrier(params->threadpool);
++    SmallTensor * const p = *shared;
++
++    if (!p->ready.load()) {
++        const int64_t t0 = ggml_time_us();
++        std::vector<float> row(n_col);
++        for (int64_t r = params->ith; r < n_row; r += params->nth) {
++            ggml_bf16_to_fp32_row((const ggml_bf16_t *) data + r * n_col, row.data(), n_col);
++            ggml_quantize_chunk(type, row.data(), p->data.data() + r * p->row_bytes, 0, 1, n_col, nullptr);
++        }
++        ggml_barrier(params->threadpool);
++        if (params->ith == 0) {
++            p->ready.store(true);
++            g_pack_us += ggml_time_us() - t0;
++        }
++    }
++    for (int64_t v = params->ith; v < n_vec; v += params->nth) {
++        q8->from_float((const float *) ((const char *) x->data + v * x->nb[1]), x8 + v * x_bytes, n_col);
++    }
++    ggml_barrier(params->threadpool);
++
++    int64_t chunk = std::max<int64_t>(4, n_row / (params->nth * 16));
++    if (n_vec > 1) {  // a chunk stays in the cache, so that the weights are read from memory once
++        chunk = std::min(chunk, std::max<int64_t>(4, (int64_t) (65536 / p->row_bytes)));
++    }
++    const int n_chunk = (int) ((n_row + chunk - 1) / chunk);
++    if (params->ith == 0) {
++        static int said = 0;
++        if (said != (int) type) {
++            said = (int) type;
++            fprintf(stderr, "ATE: attention weights in %s bits active\n", type == GGML_TYPE_Q4_0 ? "4" : "8");
++        }
++        g_packed_node = dst;  // for the timer
++        g_packed_bytes = (double) n_row * p->row_bytes * n_vec;
++    }
++    for (int c = params->ith; c < n_chunk; c = ggml_threadpool_chunk_add(params->threadpool, 1)) {
++        const int64_t end = std::min<int64_t>((c + 1) * chunk, n_row);
++        for (int64_t v = 0; v < n_vec; ++v) {
++            float * y = (float *) dst->data + v * n_row;
++            for (int64_t r = c * chunk; r < end; ++r) {
++                q->vec_dot((int) n_col, &y[r], 0, p->data.data() + r * p->row_bytes, 0, x8 + v * x_bytes, 0, 1);
++            }
++        }
++    }
++}
++
++// Free memory, and page faults since the last call: a slow stretch with either out of line points to
++// the system moving memory around, not to the math.
++void print_memory() {
++#ifdef _WIN32
++    static unsigned long last_faults = 0;
++    MEMORYSTATUSEX mem = {};
++    mem.dwLength = sizeof(mem);
++    PROCESS_MEMORY_COUNTERS use = {};
++    if (GlobalMemoryStatusEx(&mem) && GetProcessMemoryInfo(GetCurrentProcess(), &use, sizeof(use))) {
++        fprintf(stderr, "  memory: %.1f of %.1f GB free, program uses %.1f GB, %lu page faults since the last table\n",
++                mem.ullAvailPhys / 1e9, mem.ullTotalPhys / 1e9, use.WorkingSetSize / 1e9, use.PageFaultCount - last_faults);
++        last_faults = use.PageFaultCount;
++    }
++#endif
++}
++
++struct Timing {
++    bool    counting = false;  // the current graph decodes one token
++    int64_t words = 0;
++    int64_t us[N_CAT] = {};
++    double  bytes[N_CAT] = {};
++
++    void print() const {
++        if (words == 0) {
++            return;
++        }
++        int64_t total_us = 0;
++        double total_b = 0;
++        for (int c = 0; c < N_CAT; ++c) {
++            total_us += us[c];
++            total_b += bytes[c];
++        }
++        fprintf(stderr, "\nATE timing, a stretch of %lld single words\n", (long long) words);
++        fprintf(stderr, "  %-28s %9s %7s %9s %8s\n", "part", "ms/word", "share", "GB read", "GB/s");
++        for (int c = 0; c < N_CAT; ++c) {
++            const double ms = us[c] / 1000.0 / words;
++            const double gb = bytes[c] / 1e9 / words;
++            fprintf(stderr, "  %-28s %9.1f %6.0f%% %9.3f %8.1f\n", CAT_NAME[c], ms,
++                    total_us ? 100.0 * us[c] / total_us : 0.0, gb, ms > 0 ? gb / ms * 1000.0 : 0.0);
++        }
++        fprintf(stderr, "  %-28s %9.1f %6s %9.3f %8.1f\n\n", "total", total_us / 1000.0 / words, "", total_b / 1e9 / words,
++                total_us ? total_b / total_us / 1000.0 : 0.0);
++        print_memory();
++    }
++};
++
++Timing g_timing;
++
++}  // namespace
++
++extern "C" void ggml_ate_set_attn_bits(int bits) {
++    g_attn_bits = bits;
++}
++
++extern "C" bool ggml_ate_gemv(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
++    // ATE_PACK: single words read packed weights; several words at once use the unpacked kernel, so
++    // that both do the same arithmetic. ATE_GEMV: the unpacked kernel only.
++    static const bool pack = env_is("ATE_PACK", '1') && ate::bf16_pack_supported();
++    static const bool enabled = pack || (env_is("ATE_GEMV", '1') && ate::gemv_bf16_supported());
++    const struct ggml_tensor * w = dst->src[0];
++    const struct ggml_tensor * x = dst->src[1];
++
++    // a word table that is not stored as BF16: only the shortcut, and only for one word
++    const WordTable * words = w->ne[2] == 1 && w->ne[3] == 1 ? find_table(w->data, w->ne[0], w->ne[1]) : nullptr;
++    if (words && words->type != GGML_TYPE_BF16) {
++        if (params->use_ref || w->type != words->type || x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
++            dst->src[2] || x->ne[1] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || w->ne[0] != x->ne[0] ||
++            x->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) || w->nb[1] != ggml_row_size(w->type, w->ne[0]) ||
++            words->shortlist <= 0 || (int64_t) words->kept.size() <= words->shortlist) {
++            return false;
++        }
++        shortlist_mul(params, dst, *words);
++        return true;
++    }
++
++    if (params->use_ref || w->type != GGML_TYPE_BF16 || x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
++        w->ne[2] != 1 || w->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || w->ne[0] != x->ne[0] ||
++        dst->ne[0] != w->ne[1] || dst->ne[1] != x->ne[1] || dst->nb[1] != dst->ne[0] * sizeof(float) || w->nb[0] != sizeof(ggml_bf16_t) || x->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) ||
++        w->ne[0] * w->ne[1] < 65536) {
++        return false;
++    }
++
++    const int64_t n_row = w->ne[1];
++    const int64_t n_vec = x->ne[1];
++    if ((g_attn_bits == 4 || g_attn_bits == 8) && w->op == GGML_OP_NONE && !w->view_src && strstr(w->name, ".attn_") &&
++        strstr(w->name, ".weight") && w->ne[0] % 32 == 0 && w->ne[0] >= 128 && w->nb[1] == w->ne[0] * sizeof(ggml_bf16_t)) {
++        // the other threads wait at the barriers, so every thread gets the same answer from here
++        small_mul(params, dst, g_attn_bits == 4 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0);
++        return true;
++    }
++    const WordTable * table = find_table(w->data, w->ne[0], n_row);
++    if (table && table->shortlist > 0 && n_vec == 1 && w->nb[1] == w->ne[0] * sizeof(ggml_bf16_t) &&
++        (int64_t) table->kept.size() > table->shortlist) {
++        shortlist_mul(params, dst, *table);
++        return true;
++    }
++    const WordTable * filter = table && !table->keep.empty() ? table : nullptr;
++    // without a filter, long batches (prompt reading) stay as they are
++    if (!filter && (!enabled || n_vec > 32)) {
++        return false;
++    }
++
++    // only stored weight tables, whose values never change, may be kept as a packed copy
++    if (pack && n_vec == 1 && w->ne[0] % ate::kPackBlock == 0 && w->nb[1] == w->ne[0] * sizeof(ggml_bf16_t) &&
++        w->op == GGML_OP_NONE && !w->view_src && strstr(w->name, ".weight")) {
++        packed_mul(params, dst, filter);
++        return true;
++    }
++    // Small chunks claimed one by one, so a slow thread does not hold the others back. With several
++    // vectors a chunk must also stay in the cache, so that the weights are read from memory once.
++    const int64_t n_work = filter ? (int64_t) filter->kept.size() : n_row;
++    int64_t chunk = std::max<int64_t>(4, (n_work / (params->nth * 16) + 3) & ~(int64_t) 3);
++    if (n_vec > 1) {
++        chunk = std::min(chunk, std::max<int64_t>(4, (65536 / w->ne[0]) & ~(int64_t) 3));
++    }
++    const int n_chunk = (int) ((n_work + chunk - 1) / chunk);
++
++    if (params->ith == 0) {
++        static bool said = false;
++        if (!said && !filter) {
++            said = true;
++            fprintf(stderr, "ATE: tensor engine active\n");
++        }
++        if (filter) {
++            g_packed_node = dst;  // for the timer: only the kept rows are read
++            g_packed_bytes = (double) n_work * w->ne[0] * sizeof(ggml_bf16_t) * n_vec;
++        }
++        ggml_threadpool_chunk_set(params->threadpool, params->nth);
++    }
++    ggml_barrier(params->threadpool);
++
++    for (int c = params->ith; c < n_chunk; c = ggml_threadpool_chunk_add(params->threadpool, 1)) {
++        for (int64_t v = 0; v < n_vec; ++v) {
++            const float * xv = (const float *) ((const char *) x->data + v * x->nb[1]);
++            float * yv = (float *) dst->data + v * n_row;
++            const int64_t end = std::min<int64_t>((c + 1) * chunk, n_work);
++            for (int64_t k = c * chunk; k < end;) {
++                int64_t first = k, len = end - k;
++                if (filter) {
++                    first = filter->kept[k];
++                    for (len = 1; k + len < end && filter->kept[k + len] == first + len; ++len) {
++                    }
++                }
++                ate::gemv_bf16((const uint16_t *) w->data, w->nb[1] / sizeof(ggml_bf16_t), xv, yv, w->ne[0], first, first + len);
++                k += len;
++            }
++        }
++    }
++    if (filter) {
++        for (int64_t v = 0; v < n_vec; ++v) {
++            fill_skipped(*filter, (float *) dst->data + v * n_row, params->ith, params->nth);
++        }
++    }
++    return true;
++}
++
++// ATE_SHORTCUT_BITS=1: a 1-bit first look, a quarter of the size of the 4-bit one and rougher
++static bool one_bit_look(int64_t n_col) {
++    return env_is("ATE_SHORTCUT_BITS", '1') && n_col % 128 == 0;
++}
++
++extern "C" bool ggml_ate_shortcut_wants(int type, int64_t n_col, int64_t n_row) {
++    const char * best = getenv("ATE_SHORTCUT_BEST");
++    if (!env_is("ATE_SHORTCUT", '1') || !ate::gemv_bf16_supported() || n_row <= (best ? std::max(1, atoi(best)) : 4000)) {
++        return false;
++    }
++    switch (type) {
++        case GGML_TYPE_BF16:
++        case GGML_TYPE_F16:
++        case GGML_TYPE_Q8_0:
++        case GGML_TYPE_Q6_K: return one_bit_look(n_col) || n_col % 32 == 0;
++        // already close to 4 bits a value: only a 1-bit first look is smaller
++        case GGML_TYPE_Q5_K:
++        case GGML_TYPE_Q4_K: return one_bit_look(n_col);
++        default: return false;
++    }
++}
++
++extern "C" void ggml_ate_set_word_table(const void * data, int type, int64_t n_col, int64_t n_row, const uint8_t * keep,
++                                        int64_t shortlist) {
++    if (!ate::gemv_bf16_supported()) {
++        fprintf(stderr, "ATE: word skipping and the word shortcut need AVX2; every word is computed in full\n");
++        return;
++    }
++    WordTable * t = new WordTable;
++    t->data = data;
++    t->n_col = n_col;
++    t->n_row = n_row;
++    t->type = (ggml_type) type;
++    t->look = one_bit_look(n_col) ? GGML_TYPE_Q1_0 : GGML_TYPE_Q4_0;
++    t->shortlist = shortlist > 0 && ggml_ate_shortcut_wants(type, n_col, n_row) ? shortlist : 0;
++    if (keep) {
++        t->keep.assign(keep, keep + n_row);
++    }
++    for (int64_t r = 0; r < n_row; ++r) {
++        if (!keep || keep[r]) {
++            t->kept.push_back((int32_t) r);
++        }
++    }
++    const int64_t n_half = (int64_t) (n_row * ggml_row_size(t->type, n_col) / sizeof(uint16_t));
++    for (int i = 0; i < N_SAMPLE; ++i) {
++        t->sample.push_back(((const uint16_t *) data)[i * (n_half / N_SAMPLE)]);
++    }
++
++    static std::mutex mutex;
++    const std::lock_guard<std::mutex> lock(mutex);
++    std::atomic<const WordTable *> * slot = nullptr;
++    for (auto & s : g_table) {
++        const WordTable * old = s.load();
++        if (old && old->data == data) {
++            if (old->n_col == n_col && old->n_row == n_row && old->shortlist == t->shortlist && old->keep == t->keep &&
++                old->type == t->type && old->look == t->look &&
++                old->sample == t->sample) {
++                delete t;  // the same table again, as a new conversation context does
++                return;
++            }
++            slot = &s;
++            break;
++        }
++        if (!old && !slot) {
++            slot = &s;
++        }
++    }
++    if (t->shortlist > 0) {
++        t->copy.resize(t->kept.size() * ggml_row_size(t->look, n_col));
++    }
++    if (keep) {
++        fprintf(stderr, "ATE: word skipping active: %lld of %lld words are left out\n",
++                (long long) (n_row - (int64_t) t->kept.size()), (long long) n_row);
++    }
++    (slot ? *slot : g_table[0]).store(t, std::memory_order_release);
++}
++
++extern "C" bool ggml_ate_timing(void) {
++    static const bool on = env_is("ATE_TIMING", '1');
++    return on;
++}
++
++extern "C" void ggml_ate_time_graph(const struct ggml_cgraph * graph) {
++    static const bool registered = atexit([] { g_timing.print(); }) == 0;
++    (void) registered;
++    if (g_timing.words == 100) {
++        // print each stretch of 100 words by itself, so that a slow spell shows where it happened
++        g_timing.print();
++        g_timing = Timing();
++    }
++    g_timing.counting = false;
++    for (int i = 0; i < ggml_graph_n_nodes((struct ggml_cgraph *) graph); ++i) {
++        const struct ggml_tensor * n = ggml_graph_node((struct ggml_cgraph *) graph, i);
++        if (n->op == GGML_OP_FLASH_ATTN_EXT) {
++            g_timing.counting = n->src[0]->ne[1] == 1;
++            break;
++        }
++    }
++    g_timing.words += g_timing.counting;
++}
++
++extern "C" void ggml_ate_time_node(const struct ggml_tensor * node, int64_t us) {
++    if (!g_timing.counting) {
++        g_pack_us = 0;
++        return;
++    }
++    int cat = CAT_OTHER;
++    double bytes = 0;
++    if (node->op == GGML_OP_FLASH_ATTN_EXT) {
++        cat = CAT_HISTORY;
++        bytes = (double) ggml_nbytes(node->src[1]) + (double) ggml_nbytes(node->src[2]);
++    } else if (node->op == GGML_OP_MUL_MAT_ID) {
++        // only the chosen experts are read
++        const struct ggml_tensor * w = node->src[0];
++        const struct ggml_tensor * ids = node->src[2];
++        cat = CAT_EXPERTS;
++        bytes = (double) ggml_nbytes(w) / w->ne[2] * ids->ne[0] * ids->ne[1];
++    } else if (node->op == GGML_OP_MUL_MAT) {
++        const char * name = node->src[0]->name;
++        bytes = (double) ggml_nbytes(node->src[0]);
++        if (strstr(name, "output.weight") || strstr(name, "token_embd")) {
++            cat = strstr(name, "attn_output") ? CAT_ATTN_W : CAT_TABLE;
++        } else if (strstr(name, "attn_")) {
++            cat = CAT_ATTN_W;
++        }
++    }
++    if (node == g_packed_node) {
++        bytes = g_packed_bytes;
++        g_packed_node = nullptr;
++    }
++    us -= g_pack_us;
++    g_pack_us = 0;
++    g_timing.us[cat] += us;
++    g_timing.bytes[cat] += bytes;
++}
+diff --git a/ggml/src/ggml-cpu/ate/ate_hooks.h b/ggml/src/ggml-cpu/ate/ate_hooks.h
+new file mode 100644
+index 0000000..4c58c56
+--- /dev/null
++++ b/ggml/src/ggml-cpu/ate/ate_hooks.h
+@@ -0,0 +1,39 @@
++// ATE's hooks into ggml's C code: the faster BF16 matrix-vector math, and a per-step timer.
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct ggml_compute_params;
++struct ggml_tensor;
++struct ggml_cgraph;
++
++// Runs a BF16 matrix times 1 to 32 F32 vectors (longer batches are prompt reading and stay as they are). False if this node is something else. Only with ATE_PACK=1 or ATE_GEMV=1.
++bool ggml_ate_gemv(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++
++// Says that the matrix at data (n_row rows of n_col values of ggml type `type`) is the word table, and how
++// to score it. keep (may be NULL, BF16 only): rows with 0 are not multiplied and get a very low score
++// (ATE_ENGLISH=1). shortlist > 0: for one vector, score all rows with a rough copy first (4 bits, or 1 bit
++// with ATE_SHORTCUT_BITS=1), then only the best this many in full, with the same arithmetic llama.cpp uses
++// for that type; the others keep their rough score (ATE_SHORTCUT=1).
++void ggml_ate_set_word_table(const void * data, int type, int64_t n_col, int64_t n_row, const uint8_t * keep, int64_t shortlist);
++
++// Whether the shortcut would be used for a word table like this, with the current environment. A table it is
++// used for must stay row by row in memory, so llama.cpp must not rearrange it.
++bool ggml_ate_shortcut_wants(int type, int64_t n_col, int64_t n_row);
++
++// The attention weights: 0 as stored, 8 or 4 to use a Q8_0 / Q4_0 copy made in memory (ATE_ATTN_BITS).
++// Smaller to read, and it CHANGES ANSWERS. The model file is not touched. Call only between decodes.
++void ggml_ate_set_attn_bits(int bits);
++
++// With ATE_TIMING=1, thread 0 reports how long every step of a single-token graph takes.
++bool ggml_ate_timing(void);
++void ggml_ate_time_graph(const struct ggml_cgraph * graph);
++void ggml_ate_time_node(const struct ggml_tensor * node, int64_t us);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/ggml/src/ggml-cpu/ate/attn_decode.cpp b/ggml/src/ggml-cpu/ate/attn_decode.cpp
+new file mode 100644
+index 0000000..32380ed
+--- /dev/null
++++ b/ggml/src/ggml-cpu/ate/attn_decode.cpp
+@@ -0,0 +1,315 @@
++#include "attn_decode.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <limits>
++
++#if defined(__x86_64__) || defined(_M_X64)
++#define ATE_ATTN_X86
++#include <immintrin.h>
++#if defined(__GNUC__) || defined(__clang__)
++#define ATE_ATTN_AVX2 __attribute__((target("avx2,fma,f16c")))
++#else
++#define ATE_ATTN_AVX2
++#endif
++#if defined(__GNUC__) || defined(__clang__)
++#define ATE_NOINLINE __attribute__((noinline))
++#else
++#define ATE_NOINLINE __declspec(noinline)
++#endif
++#endif
++
++namespace ate {
++namespace {
++
++#ifdef ATE_ATTN_X86
++
++constexpr int kMaxDim = 512;  // widest head (Gemma 4's full-history layers)
++constexpr int kLanes = 8;    // query heads handled together
++constexpr int kRun = 32;      // terms per partial score sum (dim is a multiple of it)
++constexpr int kBlockValues = 64 * 128;  // K (and V) values per block: 64 rows of up to 128, fewer of wider heads
++
++// exp(x) for eight floats; exactly 0 below the smallest normal result, including -inf.
++ATE_ATTN_AVX2 inline __m256 exp8(__m256 x) {
++  const __m256 lo = _mm256_set1_ps(-87.0f);
++  const __m256 keep = _mm256_cmp_ps(x, lo, _CMP_GE_OQ);
++  x = _mm256_min_ps(_mm256_max_ps(x, lo), _mm256_set1_ps(88.0f));
++  const __m256 n = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504088896341f)),
++                                   _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
++  __m256 r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693359375f), x);
++  r = _mm256_fnmadd_ps(n, _mm256_set1_ps(-2.12194440e-4f), r);
++  __m256 p = _mm256_set1_ps(1.9875691500e-4f);
++  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.3981999507e-3f));
++  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3334519073e-3f));
++  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1665795894e-2f));
++  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666665459e-1f));
++  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000001201e-1f));
++  p = _mm256_fmadd_ps(p, _mm256_mul_ps(r, r), _mm256_add_ps(r, _mm256_set1_ps(1.0f)));
++  const __m256i e = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23);
++  return _mm256_and_ps(_mm256_mul_ps(p, _mm256_castsi256_ps(e)), keep);
++}
++
++ATE_ATTN_AVX2 inline void load_row(const uint16_t * src, float * dst, int dim) {
++  for (int d = 0; d < dim; d += 8) {
++    _mm256_store_ps(dst + d, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(src + d))));
++  }
++}
++
++ATE_ATTN_AVX2 inline float f16_to_f32(uint16_t h) { return _cvtsh_ss(h); }
++
++// Query tokens [t0, t0 + nt) of query heads [first, first + n_q) against KV head h,
++// rows [begin, end). Writes M, S and the output sum for token t0 + t and query head
++// first + l to dst + t * tok_stride + l * head_stride.
++template <int kWidth>  // the arrays on the stack are sized for heads up to this wide
++ATE_ATTN_AVX2 ATE_NOINLINE void group_chunk_sized(const AttnDecode & a, int h, int first, int n_q, int t0, int nt,
++                                                  int64_t begin, int64_t end, float * dst, size_t tok_stride,
++                                                  size_t head_stride) {
++  constexpr int kTok = kAttnTokensPerUnit;
++  constexpr int kBlock = kBlockValues / kWidth;  // KV rows per block, a multiple of 8
++  const int dim = a.dim;
++  alignas(32) float qt[kTok][kWidth][kLanes];    // queries, transposed and pre-scaled
++  alignas(32) float kf[kBlock][kWidth];
++  alignas(32) float vf[kBlock][kWidth];
++  alignas(32) float w[kBlock][kLanes];
++  alignas(32) float out[kTok][kLanes][kWidth];   // output sums, one row per token and query head
++  alignas(32) float add[kTok][kBlock];
++  int64_t row[kBlock];
++
++  const size_t q_head = a.q_head ? a.q_head : static_cast<size_t>(dim);
++  const size_t q_token = a.q_token ? a.q_token : q_head * a.n_head;
++  const size_t mask_token = a.mask_token ? a.mask_token : static_cast<size_t>(a.n_kv);
++  for (int t = 0; t < nt; ++t) {
++    const float * q = a.q + (t0 + t) * q_token;
++    for (int d = 0; d < dim; ++d) {
++      for (int l = 0; l < kLanes; ++l) qt[t][d][l] = l < n_q ? q[static_cast<size_t>(first + l) * q_head + d] * a.scale : 0.0f;
++    }
++    std::memset(out[t], 0, sizeof(out[t]));
++  }
++
++  const float ninf = -std::numeric_limits<float>::infinity();
++  __m256 M[kTok], S[kTok];
++  for (int t = 0; t < nt; ++t) M[t] = _mm256_set1_ps(ninf), S[t] = _mm256_setzero_ps();
++
++  for (int64_t ic = begin; ic < end;) {
++    // Collect the next block of rows that at least one token may see.
++    int n = 0;
++    for (; ic < end && n < kBlock; ++ic) {
++      bool seen = false;
++      for (int t = 0; t < nt; ++t) {
++        const float m = a.mask ? f16_to_f32(a.mask[(t0 + t) * mask_token + ic]) : 0.0f;
++        add[t][n] = m;
++        seen |= m != ninf;
++      }
++      if (!seen) continue;
++      row[n] = ic;
++      ++n;
++    }
++    if (n == 0) break;
++
++    for (int r = 0; r < n; ++r) {
++      const int64_t next = row[r] + a.read_ahead;
++      if (a.read_ahead > 0 && next < end) {
++        for (int d = 0; d < dim; d += 32) {  // 32 F16 values are one cache line
++          _mm_prefetch(reinterpret_cast<const char *>(a.k + next * a.kv_row + h * a.kv_head + d), _MM_HINT_T0);
++          _mm_prefetch(reinterpret_cast<const char *>(a.v + next * a.kv_row + h * a.kv_head + d), _MM_HINT_T0);
++        }
++      }
++      load_row(a.k + row[r] * a.kv_row + h * a.kv_head, kf[r], dim);
++      load_row(a.v + row[r] * a.kv_row + h * a.kv_head, vf[r], dim);
++    }
++    const int padded = (n + 7) & ~7;
++    for (int r = n; r < padded; ++r) {
++      std::memset(kf[r], 0, sizeof(float) * dim);
++      std::memset(vf[r], 0, sizeof(float) * dim);
++      for (int t = 0; t < nt; ++t) add[t][r] = ninf;
++    }
++
++    for (int t = 0; t < nt; ++t) {
++      // Scores: eight rows by eight query heads at a time. The sum is built from
++      // short runs: one long F32 running sum would lose precision.
++      __m256 top = _mm256_set1_ps(ninf);
++      for (int r = 0; r < padded; r += 8) {
++        __m256 total[8];
++        for (auto & x : total) x = _mm256_setzero_ps();
++        for (int base = 0; base < dim; base += kRun) {
++          __m256 s[8];
++          for (auto & x : s) x = _mm256_setzero_ps();
++          for (int d = base; d < base + kRun; ++d) {
++            const __m256 qd = _mm256_load_ps(qt[t][d]);
++#define ATE_DOT(i) s[i] = _mm256_fmadd_ps(_mm256_broadcast_ss(&kf[r + i][d]), qd, s[i]);
++            ATE_DOT(0) ATE_DOT(1) ATE_DOT(2) ATE_DOT(3) ATE_DOT(4) ATE_DOT(5) ATE_DOT(6) ATE_DOT(7)
++#undef ATE_DOT
++          }
++          for (int i = 0; i < 8; ++i) total[i] = _mm256_add_ps(total[i], s[i]);
++        }
++        for (int i = 0; i < 8; ++i) {
++          const __m256 score = _mm256_add_ps(total[i], _mm256_broadcast_ss(&add[t][r + i]));
++          _mm256_store_ps(w[r + i], score);
++          top = _mm256_max_ps(top, score);
++        }
++      }
++
++      // Online softmax: rescale what is already summed to the new maximum.
++      const __m256 newM = _mm256_max_ps(M[t], top);
++      const __m256 alpha = exp8(_mm256_sub_ps(M[t], newM));
++      S[t] = _mm256_mul_ps(S[t], alpha);
++      M[t] = newM;
++      for (int r = 0; r < padded; ++r) {
++        const __m256 p = exp8(_mm256_sub_ps(_mm256_load_ps(w[r]), newM));
++        _mm256_store_ps(w[r], p);
++        S[t] = _mm256_add_ps(S[t], p);
++      }
++
++      alignas(32) float al[kLanes];
++      _mm256_store_ps(al, alpha);
++
++      // Output sums: two query heads by 32 values at a time.
++      for (int l = 0; l < n_q; l += 2) {
++        const __m256 a0 = _mm256_broadcast_ss(&al[l]), a1 = _mm256_broadcast_ss(&al[l + 1]);
++        for (int base = 0; base < dim; base += 32) {
++          __m256 x[4], y[4];
++          for (int i = 0; i < 4; ++i) {
++            x[i] = _mm256_mul_ps(a0, _mm256_load_ps(out[t][l] + base + 8 * i));
++            y[i] = _mm256_mul_ps(a1, _mm256_load_ps(out[t][l + 1] + base + 8 * i));
++          }
++          for (int r = 0; r < padded; ++r) {
++            const __m256 w0 = _mm256_broadcast_ss(&w[r][l]), w1 = _mm256_broadcast_ss(&w[r][l + 1]);
++#define ATE_MAD(i)                                            \
++  {                                                           \
++    const __m256 val = _mm256_load_ps(vf[r] + base + 8 * i);  \
++    x[i] = _mm256_fmadd_ps(w0, val, x[i]);                    \
++    y[i] = _mm256_fmadd_ps(w1, val, y[i]);                    \
++  }
++            ATE_MAD(0) ATE_MAD(1) ATE_MAD(2) ATE_MAD(3)
++#undef ATE_MAD
++          }
++          for (int i = 0; i < 4; ++i) {
++            _mm256_store_ps(out[t][l] + base + 8 * i, x[i]);
++            _mm256_store_ps(out[t][l + 1] + base + 8 * i, y[i]);
++          }
++        }
++      }
++    }
++  }
++
++  for (int t = 0; t < nt; ++t) {
++    alignas(32) float m_out[kLanes], s_out[kLanes];
++    _mm256_store_ps(m_out, M[t]);
++    _mm256_store_ps(s_out, S[t]);
++    for (int l = 0; l < n_q; ++l) {
++      float * p = dst + t * tok_stride + l * head_stride;
++      p[0] = m_out[l];
++      p[1] = s_out[l];
++      std::memcpy(p + 2, out[t][l], sizeof(float) * dim);
++    }
++  }
++}
++
++template <typename... Args>
++void group_chunk(const AttnDecode & a, Args... args) {
++  if (a.dim <= 128) group_chunk_sized<128>(a, args...);
++  else if (a.dim <= 256) group_chunk_sized<256>(a, args...);
++  else group_chunk_sized<kMaxDim>(a, args...);
++}
++
++#endif  // ATE_ATTN_X86
++
++}  // namespace
++
++bool attn_decode_supported(int dim, int n_head, int n_head_kv) {
++#ifdef ATE_ATTN_X86
++  if (dim <= 0 || dim > kMaxDim || dim % 32 != 0 || n_head_kv <= 0 || n_head <= 0 || n_head % n_head_kv != 0) return false;
++  // Heads are accumulated in pairs; an odd group would touch a neighbour's lane.
++  const int group = n_head / n_head_kv;
++  if (group % 2 != 0) return false;
++#if defined(__GNUC__) || defined(__clang__)
++  return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
++#elif defined(__AVX2__)
++  return true;
++#else
++  return false;
++#endif
++#else
++  (void)dim, (void)n_head, (void)n_head_kv;
++  return false;
++#endif
++}
++
++void attn_decode_chunk(const AttnDecode & a, int64_t begin, int64_t end, float * partial) {
++#ifdef ATE_ATTN_X86
++  const int group = a.n_head / a.n_head_kv;
++  const size_t stride = static_cast<size_t>(2 + a.dim);
++  if (a.read_first) {
++    for (int64_t i = begin; i < end; ++i) {
++      for (size_t e = 0; e < a.kv_row; e += 32) {
++        _mm_prefetch(reinterpret_cast<const char *>(a.k + i * a.kv_row + e), _MM_HINT_T1);
++        _mm_prefetch(reinterpret_cast<const char *>(a.v + i * a.kv_row + e), _MM_HINT_T1);
++      }
++    }
++  }
++  for (int h = 0; h < a.n_head_kv; ++h) {
++    for (int g = 0; g < group; g += kLanes) {
++      const int first = h * group + g;
++      group_chunk(a, h, first, std::min(kLanes, group - g), 0, 1, begin, end, partial + first * stride, 0, stride);
++    }
++  }
++#else
++  (void)a, (void)begin, (void)end, (void)partial;
++#endif
++}
++
++namespace {
++
++// Merges the parts for one query head, adds its sink and writes the dim output values.
++void finish_head(const AttnDecode & a, int head, const float * const * parts, size_t offset, int n_parts, float * o) {
++  const int dim = a.dim;
++  float M = a.sinks ? a.sinks[head] : -std::numeric_limits<float>::infinity();
++  for (int i = 0; i < n_parts; ++i) M = std::max(M, parts[i][offset]);
++  float S = a.sinks ? std::exp(a.sinks[head] - M) : 0.0f;
++  std::memset(o, 0, sizeof(float) * dim);
++  for (int i = 0; i < n_parts; ++i) {
++    const float * p = parts[i] + offset;
++    if (p[1] == 0.0f) continue;  // no rows in this part
++    const float f = std::exp(p[0] - M);
++    S += f * p[1];
++    for (int d = 0; d < dim; ++d) o[d] += f * p[2 + d];
++  }
++  const float inv = S == 0.0f ? 0.0f : 1.0f / S;
++  for (int d = 0; d < dim; ++d) o[d] *= inv;
++}
++
++}  // namespace
++
++void attn_decode_combine(const AttnDecode & a, const float * const * partials, int n_partials, float * out) {
++  for (int h = 0; h < a.n_head; ++h) {
++    finish_head(a, h, partials, h * static_cast<size_t>(2 + a.dim), n_partials, out + static_cast<size_t>(h) * a.dim);
++  }
++}
++
++void attn_decode_unit(const AttnDecode & a, int unit, float * out) {
++#ifdef ATE_ATTN_X86
++  const int group = a.n_head / a.n_head_kv;
++  const int h = unit % a.n_head_kv;
++  const int t0 = unit / a.n_head_kv * kAttnTokensPerUnit;
++  const int nt = std::min(kAttnTokensPerUnit, a.n_tokens - t0);
++  const size_t stride = static_cast<size_t>(2 + a.dim);
++  for (int g = 0; g < group; g += kLanes) {
++    const int first = h * group + g;
++    const int n_q = std::min(kLanes, group - g);
++    float part[kAttnTokensPerUnit * kLanes * (2 + kMaxDim)];
++    group_chunk(a, h, first, n_q, t0, nt, 0, a.n_kv, part, kLanes * stride, stride);
++    const float * parts[1] = {part};
++    for (int t = 0; t < nt; ++t) {
++      for (int l = 0; l < n_q; ++l) {
++        finish_head(a, first + l, parts, (t * kLanes + l) * stride, 1,
++                    out + (static_cast<size_t>(t0 + t) * a.n_head + first + l) * a.dim);
++      }
++    }
++  }
++#else
++  (void)a, (void)unit, (void)out;
++#endif
++}
++
++}  // namespace ate
+diff --git a/ggml/src/ggml-cpu/ate/attn_decode.hpp b/ggml/src/ggml-cpu/ate/attn_decode.hpp
+new file mode 100644
+index 0000000..096947c
+--- /dev/null
++++ b/ggml/src/ggml-cpu/ate/attn_decode.hpp
+@@ -0,0 +1,55 @@
++// Attention for one or a few new tokens over a long KV cache, grouped by KV head.
++//
++// ggml's CPU decode path walks the whole cache once per query head, one row at a
++// time. With grouped-query attention several query heads share the same keys and
++// values, so this kernel takes eight query heads together and works on blocks of
++// rows. Same math as the upstream operation; only the order of work differs.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++namespace ate {
++
++struct AttnDecode {
++  const float * q;         // [n_tokens][n_head][dim]
++  const uint16_t * k;      // F16; row i of KV head h starts at k + i*kv_row + h*kv_head
++  const uint16_t * v;      // F16; same strides
++  size_t kv_row, kv_head;  // in elements
++  const uint16_t * mask;   // F16, one value per token and row, added to the score; may be null
++  const float * sinks;     // one per query head; may be null
++  int dim;                 // key and value size per head, a multiple of 32
++  int n_head, n_head_kv;   // n_head is a multiple of n_head_kv
++  int64_t n_kv;
++  float scale;
++  size_t q_head = 0;       // floats between query heads; 0 means dim
++  int n_tokens = 1;        // query tokens, each with its own mask
++  size_t q_token = 0;      // floats between query tokens; 0 means n_head * q_head
++  size_t mask_token = 0;   // mask elements between tokens; 0 means n_kv
++  // Read-ahead, for timing experiments on the one-token path. Neither changes a result.
++  int read_ahead = 0;       // ask for the keys and values this many rows before they are needed
++  bool read_first = false;  // ask for all of a part's rows, in order, before the first head
++};
++
++// Floats in one partial result: per query head, max score, weight sum and the output sum.
++inline size_t attn_decode_partial_size(const AttnDecode & a) { return static_cast<size_t>(a.n_head) * (2 + a.dim); }
++
++// True when this build and CPU can run the kernel for these sizes.
++bool attn_decode_supported(int dim, int n_head, int n_head_kv);
++
++// One new token, split by rows: each thread takes a range, then the parts are merged.
++// Attend over rows [begin, end). An empty range is allowed.
++void attn_decode_chunk(const AttnDecode & a, int64_t begin, int64_t end, float * partial);
++
++// Merge partial results (plus the sinks) into out, [n_head][dim].
++void attn_decode_combine(const AttnDecode & a, const float * const * partials, int n_partials, float * out);
++
++// Several new tokens, split by KV head and token group: each unit reads all rows and
++// writes its own finished part of out, [n_tokens][n_head][dim], so nothing is merged.
++constexpr int kAttnTokensPerUnit = 4;
++inline int attn_decode_units(const AttnDecode & a) {
++  return a.n_head_kv * ((a.n_tokens + kAttnTokensPerUnit - 1) / kAttnTokensPerUnit);
++}
++void attn_decode_unit(const AttnDecode & a, int unit, float * out);
++
++}  // namespace ate
+diff --git a/ggml/src/ggml-cpu/ate/bf16_pack.cpp b/ggml/src/ggml-cpu/ate/bf16_pack.cpp
+new file mode 100644
+index 0000000..837e2c1
+--- /dev/null
++++ b/ggml/src/ggml-cpu/ate/bf16_pack.cpp
+@@ -0,0 +1,177 @@
++#include "bf16_pack.hpp"
++
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++
++#if defined(__x86_64__) || defined(_M_X64)
++#define ATE_PACK_X86 1
++#include <immintrin.h>
++#define ATE_PACK_AVX2 __attribute__((target("avx2,fma")))
++#endif
++
++namespace ate {
++
++int read_ahead = [] {
++  const char * e = std::getenv("ATE_AHEAD");
++  return e ? std::max(0, std::atoi(e)) : 0;
++}();
++
++namespace {
++
++constexpr int kEscape = 7;           // code for "this value is in the exception list"
++constexpr uint8_t kEscapeHigh = 32;  // decodes to about 1e-19: normal, and too small to change a sum
++
++// The decoder hands out 32 floats in four registers of eight. This is where column c of a block has
++// to be stored so that the registers come out in column order. The order is chosen so that decoding
++// needs as few byte shuffles as possible, which is what these CPUs do slowest.
++inline int slot_of(int c) {
++  const int k = c / 8, e = c % 8;
++  return (k >= 2 ? 8 : 0) + k % 2 + (e < 4 ? 2 * e : 16 + 2 * (e - 4));
++}
++
++// For every base, the high byte (sign and upper exponent bits) of each of the 16 codes.
++struct Lut {
++  alignas(16) uint8_t high[128][16];
++  Lut() {
++    for (int base = 0; base < 128; ++base) {
++      for (int d = 0; d < 8; ++d) {
++        const uint8_t h = d == kEscape ? kEscapeHigh : static_cast<uint8_t>(std::max(base - d, 0));
++        high[base][d] = h;
++        high[base][d + 8] = h | 0x80;
++      }
++    }
++  }
++};
++const Lut kLut;
++
++}  // namespace
++
++PackedBf16 bf16_pack(const uint16_t * w, int64_t n_row, int64_t n_col) {
++  PackedBf16 p;
++  p.n_row = n_row;
++  p.n_col = n_col;
++  p.n_block = (n_col + kPackBlock - 1) / kPackBlock;
++  p.data.assign(static_cast<size_t>(n_row * p.n_block) * kPackBlockBytes, 0);
++  p.exc_start.reserve(n_row + 1);
++  for (int64_t r = 0; r < n_row; ++r) {
++    p.exc_start.push_back(p.exc_col.size());
++    for (int64_t b = 0; b < p.n_block; ++b) {
++      const int64_t first = b * kPackBlock;
++      const int n = static_cast<int>(std::min<int64_t>(kPackBlock, n_col - first));
++      const uint16_t * v = w + r * n_col + first;
++      int base = 0;
++      for (int c = 0; c < n; ++c) base = std::max(base, (v[c] >> 8) & 0x7F);
++      uint8_t * block = p.data.data() + static_cast<size_t>(r * p.n_block + b) * kPackBlockBytes;
++      block[0] = static_cast<uint8_t>(base);
++      // columns past the end stay zero bytes: a finite value that is multiplied by x = 0
++      for (int c = 0; c < n; ++c) {
++        int d = base - ((v[c] >> 8) & 0x7F);
++        if (d >= kEscape) {
++          d = kEscape;
++          p.exc_col.push_back(static_cast<uint32_t>(first + c));
++          p.exc_value.push_back(v[c]);
++        }
++        const int code = d | ((v[c] >> 15) << 3);
++        const int slot = slot_of(c);
++        block[1 + slot % 16] |= static_cast<uint8_t>(code << (slot / 16 * 4));  // slots 16.. use the high half
++        block[17 + slot] = static_cast<uint8_t>(v[c]);
++      }
++    }
++  }
++  p.exc_start.push_back(p.exc_col.size());
++  return p;
++}
++
++#ifdef ATE_PACK_X86
++namespace {
++
++inline float bf16_value(uint16_t h) {
++  const uint32_t bits = static_cast<uint32_t>(h) << 16;
++  float f;
++  std::memcpy(&f, &bits, sizeof(f));
++  return f;
++}
++
++ATE_PACK_AVX2 inline void decode(const uint8_t * block, __m256 * f) {
++  // the 16 code bytes in both halves; the second half takes the upper four bits of each
++  const __m256i n = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(block + 1)));
++  const __m256i codes = _mm256_and_si256(_mm256_srlv_epi32(n, _mm256_setr_epi32(0, 0, 0, 0, 4, 4, 4, 4)), _mm256_set1_epi8(0x0F));
++  const __m256i lut = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(kLut.high[block[0] & 127])));
++  const __m256i high = _mm256_shuffle_epi8(lut, codes);
++  const __m256i low = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(block + 17));
++  const __m256i lo = _mm256_unpacklo_epi8(low, high);
++  const __m256i hi = _mm256_unpackhi_epi8(low, high);
++  // a BF16 value is the upper half of a float: shift the even ones up, mask the odd ones in place
++  const __m256i upper = _mm256_set1_epi32(static_cast<int>(0xFFFF0000u));
++  f[0] = _mm256_castsi256_ps(_mm256_slli_epi32(lo, 16));
++  f[1] = _mm256_castsi256_ps(_mm256_and_si256(lo, upper));
++  f[2] = _mm256_castsi256_ps(_mm256_slli_epi32(hi, 16));
++  f[3] = _mm256_castsi256_ps(_mm256_and_si256(hi, upper));
++}
++
++// N rows at once, so each piece of x is loaded once for all of them.
++template <int N>
++ATE_PACK_AVX2 void rows(const PackedBf16 & p, const float * x, float * y, int64_t first) {
++  const size_t stride = static_cast<size_t>(p.n_block) * kPackBlockBytes;
++  const uint8_t * row = p.data.data() + static_cast<size_t>(first) * stride;
++  __m256 a[N], b[N], f[4];
++  const int ahead = read_ahead;
++  for (int r = 0; r < N; ++r) a[r] = b[r] = _mm256_setzero_ps();
++  for (int64_t j = 0; j < p.n_block; ++j) {
++    const float * xj = x + j * kPackBlock;
++    const __m256 x0 = _mm256_loadu_ps(xj), x1 = _mm256_loadu_ps(xj + 8), x2 = _mm256_loadu_ps(xj + 16),
++                 x3 = _mm256_loadu_ps(xj + 24);
++    for (int r = 0; r < N; ++r) {
++      if (ahead) ask_ahead(row + r * stride + j * kPackBlockBytes, ahead);
++      decode(row + r * stride + j * kPackBlockBytes, f);
++      a[r] = _mm256_fmadd_ps(f[2], x2, _mm256_fmadd_ps(f[0], x0, a[r]));
++      b[r] = _mm256_fmadd_ps(f[3], x3, _mm256_fmadd_ps(f[1], x1, b[r]));
++    }
++  }
++  for (int r = 0; r < N; ++r) {
++    const __m256 s = _mm256_add_ps(a[r], b[r]);
++    __m128 q = _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps(s, 1));
++    q = _mm_add_ps(q, _mm_movehl_ps(q, q));
++    q = _mm_add_ss(q, _mm_movehdup_ps(q));
++    float out = _mm_cvtss_f32(q);
++    for (uint64_t e = p.exc_start[first + r]; e < p.exc_start[first + r + 1]; ++e) {
++      out += bf16_value(p.exc_value[e]) * x[p.exc_col[e]];
++    }
++    y[first + r] = out;
++  }
++}
++
++}  // namespace
++
++bool bf16_pack_supported() { return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"); }
++
++ATE_PACK_AVX2 void bf16_unpack_row(const PackedBf16 & p, int64_t row, uint16_t * out) {
++  const uint8_t * block = p.data.data() + static_cast<size_t>(row * p.n_block) * kPackBlockBytes;
++  for (int64_t j = 0; j < p.n_block; ++j, block += kPackBlockBytes) {
++    __m256 f[4];
++    decode(block, f);
++    uint32_t bits[kPackBlock];
++    for (int k = 0; k < 4; ++k) _mm256_storeu_si256(reinterpret_cast<__m256i *>(bits + 8 * k), _mm256_castps_si256(f[k]));
++    for (int c = 0; c < kPackBlock && j * kPackBlock + c < p.n_col; ++c) {
++      out[j * kPackBlock + c] = static_cast<uint16_t>(bits[c] >> 16);
++    }
++  }
++  for (uint64_t e = p.exc_start[row]; e < p.exc_start[row + 1]; ++e) out[p.exc_col[e]] = p.exc_value[e];
++}
++
++ATE_PACK_AVX2 void bf16_packed_gemv(const PackedBf16 & p, const float * x, float * y, int64_t begin, int64_t end) {
++  int64_t r = begin;
++  for (; r + 4 <= end; r += 4) rows<4>(p, x, y, r);
++  for (; r < end; ++r) rows<1>(p, x, y, r);
++}
++
++#else
++
++bool bf16_pack_supported() { return false; }
++void bf16_unpack_row(const PackedBf16 &, int64_t, uint16_t *) {}
++void bf16_packed_gemv(const PackedBf16 &, const float *, float *, int64_t, int64_t) {}
++
++#endif
++
++}  // namespace ate
+diff --git a/ggml/src/ggml-cpu/ate/bf16_pack.hpp b/ggml/src/ggml-cpu/ate/bf16_pack.hpp
+new file mode 100644
+index 0000000..be0ebe2
+--- /dev/null
++++ b/ggml/src/ggml-cpu/ate/bf16_pack.hpp
+@@ -0,0 +1,51 @@
++// Lossless packing of BF16 weight matrices into about 12.3 bits a value, unpacked while they are read.
++// Decoding one token is limited by memory bandwidth, so fewer bytes per token is what makes it faster.
++//
++// A BF16 value is a sign, 8 exponent bits and 7 mantissa bits. Nearly all weights that sit together have
++// close exponents, so a block of 32 values is stored as:
++//   1 byte    the block's base: the largest upper-7-exponent-bits value in it
++//   16 bytes  4 bits a value: the sign, and how far below the base it is (0 to 6; 7 means "exception")
++//   32 bytes  each value's low byte, unchanged (lowest exponent bit and mantissa)
++// A value too far below the base is kept whole in a per-row exception list, so nothing is ever rounded.
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace ate {
++
++constexpr int kPackBlock = 32;          // values in a block
++constexpr size_t kPackBlockBytes = 49;  // bytes it packs into
++
++struct PackedBf16 {
++  int64_t n_row = 0, n_col = 0, n_block = 0;  // n_block: blocks in each row
++  std::vector<uint8_t> data;                  // n_row * n_block * kPackBlockBytes
++  std::vector<uint64_t> exc_start;            // n_row + 1 positions in the two lists below
++  std::vector<uint32_t> exc_col;
++  std::vector<uint16_t> exc_value;
++
++  size_t bytes() const { return data.size() + exc_start.size() * 8 + exc_col.size() * 6; }
++};
++
++// Read-ahead: how many bytes ahead of its place a heavy reading loop asks for data (0: not at all).
++// Changes no result. Set from ATE_AHEAD at start; tools/speed_check.cpp changes it between steps.
++extern int read_ahead;
++
++// Asks for the cache line `bytes` past p. Asking past the end of the data does nothing.
++inline void ask_ahead(const void * p, int bytes) {
++  __builtin_prefetch(reinterpret_cast<const void *>(reinterpret_cast<uintptr_t>(p) + bytes), 0, 3);
++}
++
++// Whether this CPU can run the decoder and kernel (AVX2 and FMA).
++bool bf16_pack_supported();
++
++// w holds n_row rows of n_col values.
++PackedBf16 bf16_pack(const uint16_t * w, int64_t n_row, int64_t n_col);
++
++// Writes the n_col values of one row back, through the same decoder the kernel uses.
++void bf16_unpack_row(const PackedBf16 & p, int64_t row, uint16_t * out);
++
++// y[r] = row r times x, for rows r in [begin, end). x holds n_block * kPackBlock values, zero after n_col.
++void bf16_packed_gemv(const PackedBf16 & p, const float * x, float * y, int64_t begin, int64_t end);
++
++}  // namespace ate
+diff --git a/ggml/src/ggml-cpu/ate/gemv_bf16.cpp b/ggml/src/ggml-cpu/ate/gemv_bf16.cpp
+new file mode 100644
+index 0000000..e6fea3c
+--- /dev/null
++++ b/ggml/src/ggml-cpu/ate/gemv_bf16.cpp
+@@ -0,0 +1,97 @@
++#include "gemv_bf16.hpp"
++
++#include <cstring>
++
++#if defined(__x86_64__) || defined(_M_X64)
++#define ATE_GEMV_X86 1
++#include <immintrin.h>
++#define ATE_GEMV_AVX2 __attribute__((target("avx2,fma")))
++#endif
++
++namespace ate {
++
++#ifdef ATE_GEMV_X86
++namespace {
++
++inline float bf16_value(uint16_t h) {
++  const uint32_t bits = static_cast<uint32_t>(h) << 16;
++  float f;
++  std::memcpy(&f, &bits, sizeof(f));
++  return f;
++}
++
++// Eight BF16 values widened to F32: the 16 bits become the upper half of the float.
++ATE_GEMV_AVX2 inline __m256 load8(const uint16_t * p) {
++  return _mm256_castsi256_ps(
++      _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p))), 16));
++}
++
++// Four rows at once, so each piece of x is loaded once for all of them. Two sums per row keep
++// eight independent additions in flight and each running sum short.
++ATE_GEMV_AVX2 void rows4(const uint16_t * w, size_t stride, const float * x, float * y, int64_t n_col) {
++  const uint16_t * r0 = w;
++  const uint16_t * r1 = w + stride;
++  const uint16_t * r2 = w + 2 * stride;
++  const uint16_t * r3 = w + 3 * stride;
++  __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0, b0 = a0, b1 = a0, b2 = a0, b3 = a0;
++  int64_t c = 0;
++  for (; c + 16 <= n_col; c += 16) {
++    const __m256 x0 = _mm256_loadu_ps(x + c), x1 = _mm256_loadu_ps(x + c + 8);
++    a0 = _mm256_fmadd_ps(load8(r0 + c), x0, a0);
++    b0 = _mm256_fmadd_ps(load8(r0 + c + 8), x1, b0);
++    a1 = _mm256_fmadd_ps(load8(r1 + c), x0, a1);
++    b1 = _mm256_fmadd_ps(load8(r1 + c + 8), x1, b1);
++    a2 = _mm256_fmadd_ps(load8(r2 + c), x0, a2);
++    b2 = _mm256_fmadd_ps(load8(r2 + c + 8), x1, b2);
++    a3 = _mm256_fmadd_ps(load8(r3 + c), x0, a3);
++    b3 = _mm256_fmadd_ps(load8(r3 + c + 8), x1, b3);
++  }
++  const __m256 s01 = _mm256_hadd_ps(_mm256_add_ps(a0, b0), _mm256_add_ps(a1, b1));
++  const __m256 s23 = _mm256_hadd_ps(_mm256_add_ps(a2, b2), _mm256_add_ps(a3, b3));
++  const __m256 s = _mm256_hadd_ps(s01, s23);
++  float out[4];
++  _mm_storeu_ps(out, _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps(s, 1)));
++  for (; c < n_col; ++c) {
++    out[0] += bf16_value(r0[c]) * x[c];
++    out[1] += bf16_value(r1[c]) * x[c];
++    out[2] += bf16_value(r2[c]) * x[c];
++    out[3] += bf16_value(r3[c]) * x[c];
++  }
++  std::memcpy(y, out, sizeof(out));
++}
++
++ATE_GEMV_AVX2 void row1(const uint16_t * w, const float * x, float * y, int64_t n_col) {
++  __m256 a = _mm256_setzero_ps(), b = a;
++  int64_t c = 0;
++  for (; c + 16 <= n_col; c += 16) {
++    a = _mm256_fmadd_ps(load8(w + c), _mm256_loadu_ps(x + c), a);
++    b = _mm256_fmadd_ps(load8(w + c + 8), _mm256_loadu_ps(x + c + 8), b);
++  }
++  const __m256 s = _mm256_add_ps(a, b);
++  __m128 q = _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps(s, 1));
++  q = _mm_add_ps(q, _mm_movehl_ps(q, q));
++  q = _mm_add_ss(q, _mm_movehdup_ps(q));
++  float out = _mm_cvtss_f32(q);
++  for (; c < n_col; ++c) out += bf16_value(w[c]) * x[c];
++  *y = out;
++}
++
++}  // namespace
++
++bool gemv_bf16_supported() { return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"); }
++
++ATE_GEMV_AVX2 void gemv_bf16(const uint16_t * w, size_t row_stride, const float * x, float * y, int64_t n_col,
++                             int64_t begin, int64_t end) {
++  int64_t r = begin;
++  for (; r + 4 <= end; r += 4) rows4(w + r * row_stride, row_stride, x, y + r, n_col);
++  for (; r < end; ++r) row1(w + r * row_stride, x, y + r, n_col);
++}
++
++#else
++
++bool gemv_bf16_supported() { return false; }
++void gemv_bf16(const uint16_t *, size_t, const float *, float *, int64_t, int64_t, int64_t) {}
++
++#endif
++
++}  // namespace ate
+diff --git a/ggml/src/ggml-cpu/ate/gemv_bf16.hpp b/ggml/src/ggml-cpu/ate/gemv_bf16.hpp
+new file mode 100644
+index 0000000..213b62d
+--- /dev/null
++++ b/ggml/src/ggml-cpu/ate/gemv_bf16.hpp
+@@ -0,0 +1,19 @@
++// The "tensor engine": a BF16 matrix times one F32 vector, the math behind the large layers that every
++// new token passes through (attention weights and the output table).
++//
++// Unlike ggml's path, the vector stays F32 (ggml rounds it to BF16 first), so results are a little
++// closer to exact arithmetic and each element needs one conversion instead of two.
++#pragma once
++#include <cstddef>
++#include <cstdint>
++
++namespace ate {
++
++// Whether this CPU can run the kernel (AVX2 and FMA).
++bool gemv_bf16_supported();
++
++// y[r] = sum over c < n_col of w[r * row_stride + c] * x[c], for rows r in [begin, end).
++// w is BF16; row_stride is in elements.
++void gemv_bf16(const uint16_t * w, size_t row_stride, const float * x, float * y, int64_t n_col, int64_t begin, int64_t end);
++
++}  // namespace ate
+diff --git a/ggml/src/ggml-cpu/ate/row_filter.hpp b/ggml/src/ggml-cpu/ate/row_filter.hpp
+new file mode 100644
+index 0000000..c031a40
+--- /dev/null
++++ b/ggml/src/ggml-cpu/ate/row_filter.hpp
+@@ -0,0 +1,58 @@
++// Which entries of the word table "English and code only" leaves out: words written in another script.
++// Anything unclear is kept: digits, symbols, emoji, Latin letters with accents, stray bytes of a character.
++#pragma once
++#include <cstddef>
++#include <cstdint>
++
++namespace ate {
++
++// Code points of scripts other than Latin.
++inline bool other_script(uint32_t c) {
++  static const uint32_t range[][2] = {
++      {0x0370, 0x052F},  {0x0530, 0x08FF},   // Greek, Cyrillic, Armenian, Hebrew, Arabic and neighbours
++      {0x0900, 0x11FF},  {0x1200, 0x1AAF},   // Indian, Thai, Tibetan, Myanmar, Georgian, Ethiopic, Khmer and others
++      {0x1B00, 0x1CBF},  {0x1F00, 0x1FFF},   // more Indian and Indonesian scripts, accented Greek
++      {0x2D00, 0x2DFF},  {0x3040, 0x31FF},   // Georgian and Ethiopic extras, Japanese kana, Korean letters
++      {0x3400, 0x4DBF},  {0x4E00, 0x9FFF},   // Chinese characters
++      {0xA000, 0xABFF},  {0xAC00, 0xD7FF},   // Yi, Vai and others, Korean
++      {0xF900, 0xFAFF},  {0xFB1D, 0xFDFF},   // Chinese, Hebrew and Arabic variant forms
++      {0xFE70, 0xFEFC},  {0xFF66, 0xFFDC},
++      {0x10000, 0x1CFFF}, {0x1E000, 0x1EFFF}, {0x20000, 0x3FFFF}};
++  for (const auto & r : range) {
++    if (c >= r[0] && c <= r[1]) return true;
++  }
++  return false;
++}
++
++// s holds the bytes a token prints, which may begin or end in the middle of a character.
++inline bool row_filter_skips(const char * s, size_t n) {
++  const uint8_t * p = (const uint8_t *) s;
++  size_t i = 0;
++  while (i < n && (p[i] & 0xC0) == 0x80) ++i;  // the end of a character begun in the previous token
++  size_t n_letter = 0, n_other = 0, n_greek = 0;
++  while (i < n) {
++    const uint8_t lead = p[i];
++    const size_t len = lead < 0x80 ? 1 : (lead & 0xE0) == 0xC0 ? 2 : (lead & 0xF0) == 0xE0 ? 3 : (lead & 0xF8) == 0xF0 ? 4 : 1;
++    if (i + len > n) {
++      // a character cut off at the end: its first byte already tells the script for most of them
++      if (n_other == 0 && ((lead >= 0xE3 && lead <= 0xED) || (lead >= 0xD0 && lead <= 0xD3) ||
++                           (lead >= 0xD6 && lead <= 0xDF) || lead == 0xE0)) {
++        return true;
++      }
++      break;
++    }
++    uint32_t c = len == 1 ? lead : lead & (0x7F >> len);
++    for (size_t k = 1; k < len; ++k) c = (c << 6) | (p[i + k] & 0x3F);
++    // spaces, digits and punctuation beside a letter do not count as letters
++    if (c >= 0x80 || ((c | 0x20) >= 'a' && (c | 0x20) <= 'z')) ++n_letter;
++    if (other_script(c)) {
++      ++n_other;
++      if (c >= 0x0370 && c <= 0x03FF) ++n_greek;
++    }
++    i += len;
++  }
++  if (n_other == 1 && n_greek == 1 && n_letter == 1) return false;  // a single Greek letter, as used in maths
++  return n_other > 0;
++}
++
++}  // namespace ate
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index dc1a349..5b7d357 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -15,6 +15,7 @@
+ #include "ggml.h"
+ #include "common.h"
+ #include "tiled/tiled.h"
++#include "ate/ate_hooks.h"
+ 
+ #if defined(_MSC_VER) || defined(__MINGW32__)
+ #include <malloc.h> // using malloc.h with MSC/MINGW
+@@ -1372,6 +1373,11 @@ void ggml_compute_forward_mul_mat(
+         return;
+     }
+ 
++    if (ggml_ate_gemv(params, dst)) {
++        ggml_compute_forward_mul_mat_scale(params, dst);
++        return;
++    }
++
+     // If tiled is supported, it will execute the full op here and we return
+     if (ggml_compute_forward_mul_mat_tiled(params, dst)) {
+         ggml_compute_forward_mul_mat_scale(params, dst);
+@@ -3198,7 +3204,7 @@ struct ggml_cplan ggml_graph_plan(
+ 
+                         // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
+                         // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
+-                        size_t n_chunks = n_tasks;
++                        size_t n_chunks = 4*n_tasks; // ATE: four cache parts per thread
+                         size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
+ 
+                         cur += MAX(prefill, decode);
+@@ -3329,6 +3335,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
+ #endif
+ 
++    const bool ate_timing = ggml_ate_timing();
++    if (ate_timing && state->ith == 0) {
++        ggml_ate_time_graph(cgraph);
++    }
++
+     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
+         struct ggml_tensor * node = cgraph->nodes[node_n];
+ 
+@@ -3341,6 +3352,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+             continue;
+         }
+ 
++        const int64_t ate_t0 = ate_timing ? ggml_time_us() : 0;
++
+         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
+         // Try fused ops, fall back to normal compute
+         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+@@ -3356,9 +3369,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+             tp->ec    = GGML_STATUS_ABORTED;
+         }
+ 
+-        if (node_n + 1 < cgraph->n_nodes) {
++        // when timing, wait after the last step too, so that its time is complete
++        if (node_n + 1 < cgraph->n_nodes || ate_timing) {
+             ggml_barrier(state->threadpool);
+         }
++
++        if (ate_timing && state->ith == 0) {
++            ggml_ate_time_node(node, ggml_time_us() - ate_t0);
++        }
+     }
+ 
+ #ifdef GGML_USE_OPENMP
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index bd05bfb..0fe5323 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -3,6 +3,7 @@
+ #include "ggml-cpu.h"
+ #include "repack.h"
+ #include "traits.h"
++#include "ate/ate_hooks.h"
+ #include "ggml-impl.h"
+ #include "amx/amx.h"
+ 
+@@ -782,6 +783,10 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
+         return (void *)ggml_backend_cpu_set_use_ref;
+     }
+ 
++    if (strcmp(name, "ggml_ate_set_word_table") == 0) {
++        return (void *)ggml_ate_set_word_table;
++    }
++
+     // threadpool - TODO:  move to ggml-base
+     if (strcmp(name, "ggml_threadpool_new") == 0) {
+         return (void *)ggml_threadpool_new;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index eccb836..6964b83 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -1,5 +1,7 @@
+ #include "ops.h"
+ 
++#include "ate/attn_decode.hpp"
++
+ #include "ggml-cpu.h"
+ #include "ggml-impl.h"
+ #include "binary-ops.h"
+@@ -9,6 +11,8 @@
+ #include "vec.h"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <vector>
+ #include <cfloat>
+ #include <cmath>
+ 
+@@ -9570,6 +9574,117 @@ static void ggml_flash_attn_ext_reduce_partials(
+     }
+ }
+ 
++// ATE: one or a few new tokens over a long cache, with query heads that share keys and values
++// handled together (ate/attn_decode.cpp). Same math as the code below. Set the
++// environment variable ATE_ATTN=0 to use the original code instead.
++static bool ggml_compute_forward_flash_attn_ext_ate(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    static const bool enabled = []() { const char * e = getenv("ATE_ATTN"); return !e || strcmp(e, "0") != 0; }();
++
++    const ggml_tensor * q     = dst->src[0];
++    const ggml_tensor * k     = dst->src[1];
++    const ggml_tensor * v     = dst->src[2];
++    const ggml_tensor * mask  = dst->src[3];
++    const ggml_tensor * sinks = dst->src[4];
++
++    float scale         = 1.0f;
++    float max_bias      = 0.0f;
++    float logit_softcap = 0.0f;
++
++    memcpy(&scale,         (float *) dst->op_params + 0, sizeof(float));
++    memcpy(&max_bias,      (float *) dst->op_params + 1, sizeof(float));
++    memcpy(&logit_softcap, (float *) dst->op_params + 2, sizeof(float));
++
++    const int64_t DK     = k->ne[0];
++    const int64_t n_kv   = k->ne[1];
++    const int64_t n_head = q->ne[2];
++    const int64_t n_tok  = q->ne[1];
++
++    // every thread must reach the same answer, so it depends on the tensors alone
++    const bool usable = enabled && !params->use_ref &&
++        q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
++        !dst->src[5] && !dst->src[6] && !dst->src[7] &&
++        max_bias == 0.0f && logit_softcap == 0.0f &&
++        n_tok >= 1 && n_tok <= 32 && (n_tok == 1 || k->ne[2] >= 4) && q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1 && n_kv > 0 &&
++        q->nb[0] == sizeof(float) && k->nb[0] == sizeof(ggml_fp16_t) &&
++        v->ne[0] == DK && v->ne[1] == n_kv && v->ne[2] == k->ne[2] && v->nb[0] == k->nb[0] && v->nb[1] == k->nb[1] && v->nb[2] == k->nb[2] &&
++        (!mask || (mask->type == GGML_TYPE_F16 && mask->ne[0] == n_kv && mask->ne[1] == n_tok && mask->ne[2] == 1 && mask->ne[3] == 1)) &&
++        (!sinks || (sinks->type == GGML_TYPE_F32 && sinks->ne[0] == n_head)) &&
++        dst->ne[0] == DK && dst->ne[1] == n_head && dst->ne[2] == n_tok && dst->nb[1] == DK * sizeof(float) &&
++        dst->nb[2] == n_head * DK * sizeof(float) &&
++        ate::attn_decode_supported((int) DK, (int) n_head, (int) k->ne[2]);
++    if (!usable) {
++        return false;
++    }
++
++    ate::AttnDecode a = {};
++    a.q         = (const float *) q->data;
++    a.q_head    = q->nb[2] / sizeof(float);
++    a.k         = (const uint16_t *) k->data;
++    a.v         = (const uint16_t *) v->data;
++    a.kv_row    = k->nb[1] / sizeof(ggml_fp16_t);
++    a.kv_head   = k->nb[2] / sizeof(ggml_fp16_t);
++    a.mask      = mask ? (const uint16_t *) mask->data : nullptr;
++    a.sinks     = sinks ? (const float *) sinks->data : nullptr;
++    a.dim       = (int) DK;
++    a.n_head    = (int) n_head;
++    a.n_head_kv = (int) k->ne[2];
++    a.n_kv      = n_kv;
++    a.scale     = scale;
++    a.n_tokens  = (int) n_tok;
++    a.q_token   = q->nb[1] / sizeof(float);
++    a.mask_token = mask ? mask->nb[1] / sizeof(ggml_fp16_t) : 0;
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++
++    if (n_tok > 1) {
++        if (ith == 0) {
++            static std::atomic_flag said_many = ATOMIC_FLAG_INIT;
++            if (!said_many.test_and_set()) {
++                fprintf(stderr, "ATE: several-token attention active\n");
++            }
++            ggml_threadpool_chunk_set(params->threadpool, nth);
++        }
++        ggml_barrier(params->threadpool);
++        const int n_unit = ate::attn_decode_units(a);
++        for (int u = ith; u < n_unit; u = ggml_threadpool_chunk_add(params->threadpool, 1)) {
++            ate::attn_decode_unit(a, u, (float *) dst->data);
++        }
++        return true;
++    }
++
++    const int64_t n_part    = 4 * nth;
++    const int64_t per_part  = (n_kv + n_part - 1) / n_part;
++    const size_t  part_size = ate::attn_decode_partial_size(a);
++    GGML_ASSERT(params->wsize >= n_part * part_size * sizeof(float)); // sized in ggml-cpu.c
++    float * parts = (float *) params->wdata;
++
++    if (ith == 0) {
++        static std::atomic_flag said = ATOMIC_FLAG_INIT;
++        if (!said.test_and_set()) {
++            fprintf(stderr, "ATE: grouped attention active\n");
++        }
++        ggml_threadpool_chunk_set(params->threadpool, nth);
++    }
++    ggml_barrier(params->threadpool);
++
++    for (int64_t p = ith; p < n_part; p = ggml_threadpool_chunk_add(params->threadpool, 1)) {
++        ate::attn_decode_chunk(a, std::min(p * per_part, n_kv), std::min((p + 1) * per_part, n_kv), parts + p * part_size);
++    }
++    ggml_barrier(params->threadpool);
++
++    if (ith == 0) {
++        std::vector<const float *> list(n_part);
++        for (int64_t p = 0; p < n_part; ++p) {
++            list[p] = parts + p * part_size;
++        }
++        ate::attn_decode_combine(a, list.data(), (int) n_part, (float *) dst->data);
++    }
++    return true;
++}
++
+ static void ggml_compute_forward_flash_attn_ext_f16(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+@@ -9614,6 +9729,10 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+     GGML_ASSERT(nb1 <= nb2);
+     GGML_ASSERT(nb2 <= nb3);
+ 
++    if (ggml_compute_forward_flash_attn_ext_ate(params, dst)) {
++        return;
++    }
++
+     const int ith = params->ith;
+     const int nth = params->nth;
+ 
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index 6624398..818e852 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -11,12 +11,16 @@
+ 
+ #include "arch-fallback.h"
+ 
++#include <atomic>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
++#include <vector>
+ #include <cassert>
+ #include <cstdio>  // for GGML_ASSERT
+ 
+ #include "repack.h"
++#include "ate/ate_hooks.h"
+ 
+ #if defined(__GNUC__)
+ #pragma GCC diagnostic ignored "-Woverlength-strings"
+@@ -4896,7 +4900,47 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+                 return;
+             }
+ 
+-            for (int ir1 = 0; ir1 < nr1; ir1++) {
++            // ATE_MOE_BATCH=1: an expert that has four or more rows takes them through gemm, which reads
++            // each weight once for several rows, instead of one gemv a row. The same numbers go in.
++            // Read at each use, so that one program can compare both ways (tools/moe_check.cpp).
++            const char * ate_env   = std::getenv("ATE_MOE_BATCH");
++            // Only MXFP4 (gpt-oss): there both ways give the same numbers. With Q4_K experts (Qwen, Gemma)
++            // they do not, so those keep llama.cpp's own math.
++            const bool   ate_group = ate_env != nullptr && std::atoi(ate_env) != 0 && src0->type == GGML_TYPE_MXFP4;
++            const int64_t grouped = ate_group ? nr1 - nr1 % 4 : 0;
++            if (grouped > 0) {
++                static std::atomic<bool> announced{false};
++                if (!announced.exchange(true)) {
++                    fprintf(stderr, "ATE: grouped expert math active\n");
++                }
++
++                const int64_t ncols = src0_cur_end - src0_cur_start;
++                thread_local std::vector<float>   in4, out;
++                thread_local std::vector<int64_t> packed;  // int64 for alignment
++                in4.resize(4 * ne10);
++                out.resize(grouped * ncols);
++                packed.resize((grouped * nbw1) / sizeof(int64_t) + 8);
++
++                for (int64_t g = 0; g < grouped; g += 4) {
++                    for (int k = 0; k < 4; ++k) {
++                        const struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, g + k);
++                        memcpy(in4.data() + k * ne10,
++                               (const char *) src1->data + rm.i2 * nb12 + (rm.i1 % ne11) * nb11, ne10 * sizeof(float));
++                    }
++                    ggml_quantize_mat_t<INTER_SIZE, PARAM_TYPE>(in4.data(), (char *) packed.data() + g * nbw1, 4, ne10);
++                }
++
++                gemm<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
++                    ne00, out.data(), ncols, src0_cur + src0_cur_start * nb01, packed.data(), grouped, ncols);
++
++                for (int64_t g = 0; g < grouped; ++g) {
++                    const struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, g);
++                    memcpy((float *) ((char *) dst->data + (rm.i1 * nb1 + rm.i2 * nb2)) + src0_cur_start,
++                           out.data() + g * ncols, ncols * sizeof(float));
++                }
++            }
++
++            for (int ir1 = grouped; ir1 < nr1; ir1++) {
+                 struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
+ 
+                 const int id = row_mapping.i1;  // selected expert index
+@@ -5211,6 +5255,12 @@ static size_t ggml_backend_cpu_repack_buffer_type_get_alignment(ggml_backend_buf
+ namespace ggml::cpu::repack {
+ class extra_buffer_type : ggml::cpu::extra_buffer_type {
+     bool supports_op(ggml_backend_dev_t, const struct ggml_tensor * op) override {
++        // ATE: a word table that the shortcut reads must stay row by row, so it is not rearranged
++        if (op->op == GGML_OP_MUL_MAT && (strcmp(op->src[0]->name, "output.weight") == 0 ||
++                                          strcmp(op->src[0]->name, "token_embd.weight") == 0) &&
++                ggml_ate_shortcut_wants(op->src[0]->type, op->src[0]->ne[0], op->src[0]->ne[1])) {
++            return false;
++        }
+         if (    op->op == GGML_OP_MUL_MAT &&
+                 op->src[0]->buffer &&
+                 (ggml_n_dims(op->src[0]) == 2) &&
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 30b6d1e..052309c 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -14,6 +14,8 @@
+ #include "llama-sampler.h"
+ #include "llama.h"
+ 
++#include "../ggml/src/ggml-cpu/ate/row_filter.hpp"
++
+ #include <algorithm>
+ #include <cinttypes>
+ #include <cmath>
+@@ -174,6 +176,60 @@ static const llm_fused_op_probe llm_fused_op_out_prod_probe = {
+     /*.n_tokens_per_seq =*/ 1,
+ };
+ 
++// Tells the CPU math about the output table. ATE_ENGLISH=1: words in other scripts than Latin need no
++// score. ATE_SHORTCUT=1: score all words roughly first, and only the best ATE_SHORTCUT_BEST (4000) in full.
++static void ate_word_table(const llama_model & model, ggml_backend_t backend_cpu) {
++    const char * on_english  = getenv("ATE_ENGLISH");
++    const char * on_shortcut = getenv("ATE_SHORTCUT");
++    bool english = on_english && on_english[0] == '1';
++    const bool shortcut = on_shortcut && on_shortcut[0] == '1';
++    // a memory-sizing dry run has no weights yet: nothing to tell the math, and nothing to warn about
++    if ((!english && !shortcut) || model.no_alloc()) {
++        return;
++    }
++    const auto & vocab = model.vocab;
++    // for models that reuse the input table (Gemma), model.output is that table
++    const ggml_tensor * table = model.output ? model.output : model.get_tensor("output.weight");
++    ggml_backend_dev_t dev = ggml_backend_get_device(backend_cpu);
++    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++    auto set_table = reg ? (void (*)(const void *, int, int64_t, int64_t, const uint8_t *, int64_t))
++                            ggml_backend_reg_get_proc_address(reg, "ggml_ate_set_word_table") : nullptr;
++    const bool known = table && (table->type == GGML_TYPE_BF16 || table->type == GGML_TYPE_F16 || table->type == GGML_TYPE_Q8_0 ||
++                                 table->type == GGML_TYPE_Q6_K || table->type == GGML_TYPE_Q5_K || table->type == GGML_TYPE_Q4_K);
++    if (!set_table || !known || !table->data || table->ne[1] != vocab.n_tokens()) {
++        fprintf(stderr, "ATE: ATE_ENGLISH and ATE_SHORTCUT have no effect on this model: its word table is not one they handle\n");
++        return;
++    }
++    if (english && table->type != GGML_TYPE_BF16) {
++        fprintf(stderr, "ATE: ATE_ENGLISH has no effect on this model: it needs a BF16 word table\n");
++        english = false;
++        if (!shortcut) {
++            return;
++        }
++    }
++    if (english && vocab.get_type() == LLAMA_VOCAB_TYPE_NONE) {
++        fprintf(stderr, "ATE: ATE_ENGLISH has no effect on this model: it has no word list\n");
++        english = false;
++    }
++    std::vector<uint8_t> keep;
++    if (english) {
++        keep.assign(vocab.n_tokens(), 1);
++        for (llama_token id = 0; id < vocab.n_tokens(); ++id) {
++            const auto attr = vocab.token_get_attr(id);
++            if (attr & LLAMA_TOKEN_ATTR_UNUSED) {
++                keep[id] = 0;
++            } else if (!(attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN)) &&
++                       !vocab.is_eog(id)) {
++                const std::string & piece = vocab.token_to_piece(id);
++                keep[id] = !ate::row_filter_skips(piece.data(), piece.size());
++            }
++        }
++    }
++    const char * best = getenv("ATE_SHORTCUT_BEST");
++    const int64_t shortlist = !shortcut ? 0 : std::max(1, best ? atoi(best) : 4000);
++    set_table(table->data, (int) table->type, table->ne[0], table->ne[1], english ? keep.data() : nullptr, shortlist);
++}
++
+ llama_context::llama_context(
+         const llama_model & model,
+               llama_context_params params) :
+@@ -559,6 +615,8 @@ llama_context::llama_context(
+         }
+         backends.emplace_back(backend_cpu);
+ 
++        ate_word_table(model, backend_cpu);
++
+         // create a list of the set_n_threads functions in the backends
+         for (auto & backend : backends) {
+             ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());

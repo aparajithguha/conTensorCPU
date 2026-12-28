@@ -1,0 +1,16 @@
+{
+  "name": "gpt-oss-20b",
+  "source": "openai/gpt-oss-20b config.json and model card, read 2026-12-23. Shapes only, no weights.",
+  "hidden": 2880, "vocab": 201088, "tied_output": false,
+  "full_layers": 12, "sliding_layers": 12, "linear_layers": 0,
+  "experts": 32, "active_experts": 4, "expert_intermediate": 2880, "shared_intermediate": 0, "gated_mlp": true,
+  "heads": 64, "kv_heads": 8, "head_dim": 64, "global_kv_heads": 8, "global_head_dim": 64,
+  "shared_kv": false, "global_shared_kv": false, "sliding_window": 128, "max_context": 131072, "attention_budget": 0,
+  "indexer_heads": 0, "indexer_kv_heads": 0, "indexer_head_dim": 0,
+  "linear_key_heads": 0, "linear_key_dim": 0, "linear_value_heads": 0, "linear_value_dim": 0,
+  "ngram_reads_per_token": 0, "ngram_table_bytes": 0,
+  "draft_layers": 0,
+  "expert_format": "mxfp4", "other_format": "q8_0",
+  "published_total": 21e9, "published_active": 3.6e9,
+  "published_file_bytes": 0
+}

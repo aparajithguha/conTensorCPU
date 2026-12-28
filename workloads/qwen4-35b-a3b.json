@@ -1,0 +1,16 @@
+{
+  "name": "qwen4-35b-a3b",
+  "source": "Qwen/Qwen4-35B-A3B config.json and model card, read 2026-12-23. Shapes only, no weights.",
+  "hidden": 2048, "vocab": 248320, "tied_output": false,
+  "full_layers": 10, "sliding_layers": 0, "linear_layers": 30,
+  "experts": 256, "active_experts": 8, "expert_intermediate": 512, "shared_intermediate": 512, "gated_mlp": true,
+  "heads": 16, "kv_heads": 2, "head_dim": 256, "global_kv_heads": 2, "global_head_dim": 256,
+  "shared_kv": false, "global_shared_kv": false, "sliding_window": 0, "max_context": 1048576, "attention_budget": 2048,
+  "indexer_heads": 4, "indexer_kv_heads": 1, "indexer_head_dim": 128,
+  "linear_key_heads": 16, "linear_key_dim": 128, "linear_value_heads": 32, "linear_value_dim": 128,
+  "ngram_reads_per_token": 8, "ngram_table_bytes": 11520000000,
+  "draft_layers": 1,
+  "expert_format": "q4_k", "other_format": "q4_k",
+  "published_total": 35e9, "published_active": 3e9,
+  "published_file_bytes": 23660000000
+}

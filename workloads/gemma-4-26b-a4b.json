@@ -1,0 +1,16 @@
+{
+  "name": "gemma-4-26b-a4b",
+  "source": "google/gemma-4-26B-A4B-it config.json and model card, read 2026-12-23. Shapes only, no weights.",
+  "hidden": 2816, "vocab": 262144, "tied_output": true,
+  "full_layers": 5, "sliding_layers": 25, "linear_layers": 0,
+  "experts": 128, "active_experts": 8, "expert_intermediate": 704, "shared_intermediate": 2112, "gated_mlp": true,
+  "heads": 16, "kv_heads": 8, "head_dim": 256, "global_kv_heads": 2, "global_head_dim": 512,
+  "shared_kv": false, "global_shared_kv": true, "sliding_window": 1024, "max_context": 262144, "attention_budget": 0,
+  "indexer_heads": 0, "indexer_kv_heads": 0, "indexer_head_dim": 0,
+  "linear_key_heads": 0, "linear_key_dim": 0, "linear_value_heads": 0, "linear_value_dim": 0,
+  "ngram_reads_per_token": 0, "ngram_table_bytes": 0,
+  "draft_layers": 0,
+  "expert_format": "q4_k", "other_format": "q4_k",
+  "published_total": 25.2e9, "published_active": 3.8e9,
+  "published_file_bytes": 16950000000
+}

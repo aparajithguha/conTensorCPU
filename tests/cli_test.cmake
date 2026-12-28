@@ -1,0 +1,133 @@
+# End-to-end checks of the command line: exit codes, output, cleanup.
+file(REMOVE_RECURSE "${WORK}")
+file(MAKE_DIRECTORY "${WORK}/disk")
+
+function(run expected)
+  execute_process(COMMAND "${ATE}" ${ARGN} WORKING_DIRECTORY "${WORK}"
+                  RESULT_VARIABLE code OUTPUT_VARIABLE out ERROR_VARIABLE err)
+  if(NOT code STREQUAL "${expected}")
+    message(FATAL_ERROR "ate ${ARGN}: exit ${code}, expected ${expected}\n${out}\n${err}")
+  endif()
+  set(out "${out}" PARENT_SCOPE)
+endfunction()
+
+set(quick --seconds 0.02 --repeat 1 --threads 1,2 --memory-mb 32)
+
+run(0 --help)
+run(2 bogus command)
+run(2 benchmark cpu --threads 0)
+run(2 benchmark cpu --nonsense 1)
+run(2 benchmark storage)
+run(2 report)
+
+run(0 hardware scan --format json)
+string(JSON ncpu GET "${out}" hardware cpu logical_processors)
+string(JSON ram GET "${out}" hardware memory total_bytes)
+if(ncpu LESS 1)
+  message(FATAL_ERROR "no processors reported")
+endif()
+
+run(2 benchmark cpu ${quick} --repeat 2.5)
+run(0 hardware scan --format csv)
+if(NOT out MATCHES "cpu\\.logical_processors,[0-9]+")
+  message(FATAL_ERROR "scan CSV has no hardware: ${out}")
+endif()
+
+run(0 benchmark cpu ${quick} --format json --out cpu.json)
+string(JSON status GET "${out}" status)
+if(NOT status STREQUAL "complete")
+  message(FATAL_ERROR "cpu status ${status}")
+endif()
+run(0 benchmark memory ${quick} --format csv)
+
+# Storage test must delete its file and leave existing files alone.
+file(WRITE "${WORK}/disk/keep.txt" "keep")
+run(0 benchmark storage ${quick} --dir disk --file-mb 16)
+file(GLOB left RELATIVE "${WORK}/disk" "${WORK}/disk/*")
+if(NOT left STREQUAL "keep.txt")
+  message(FATAL_ERROR "storage folder after test: ${left}")
+endif()
+
+file(WRITE "${WORK}/run.cfg" "# comment\nrepeat=2\nseconds=0.02\nthreads=1\nmemory-mb=32\n")
+run(0 benchmark cpu --config run.cfg --repeat 1 --format json)
+string(JSON reps GET "${out}" config repeat)
+string(JSON secs GET "${out}" config seconds)
+if(NOT reps EQUAL 1 OR NOT secs EQUAL 0.02)
+  message(FATAL_ERROR "config file: repeat=${reps} seconds=${secs}")
+endif()
+run(2 benchmark cpu ${quick} --backend nonsense)
+
+run(0 report cpu.json)
+run(0 report cpu.json --format csv)
+file(WRITE "${WORK}/broken.json" "{")
+run(1 report broken.json)
+
+run(0 hardware profile ${quick} --dir disk --file-mb 16 --sustained-seconds 0.6 --out reports/p.json)
+if(NOT EXISTS "${WORK}/reports/p.json" OR NOT EXISTS "${WORK}/reports/p.csv")
+  message(FATAL_ERROR "profile did not save its reports")
+endif()
+
+# A drive that cannot be written must not lose the results from the others.
+if(NOT CMAKE_HOST_WIN32)
+  file(MAKE_DIRECTORY "${WORK}/locked")
+  file(CHMOD "${WORK}/locked" PERMISSIONS OWNER_READ OWNER_EXECUTE)
+  run(1 hardware profile ${quick} --dir disk --dir locked --file-mb 16 --sustained-seconds 0 --out reports/l.json)
+  file(CHMOD "${WORK}/locked" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+  file(READ "${WORK}/reports/l.json" saved)
+  if(NOT saved MATCHES "sequential_read" OR NOT saved MATCHES "incomplete")
+    message(FATAL_ERROR "results from the good folder were lost")
+  endif()
+endif()
+
+# Phase 1: maths checks, tensor baseline and estimator.
+set(shapes --workloads "${SRC}/workloads")
+run(0 validate ${shapes} --threads 2 --out validate.json)
+if(NOT out MATCHES "passed, 0 failed")
+  message(FATAL_ERROR "validate: ${out}")
+endif()
+run(0 benchmark tensor ${shapes} --seconds 0.01 --repeat 1 --threads 2 --memory-mb 64 --out tensor.json)
+run(0 estimate ${shapes} --profile reports/p.json --tensor tensor.json)
+if(NOT out MATCHES "Not measured token speed" OR NOT out MATCHES "verdict:")
+  message(FATAL_ERROR "estimate text: ${out}")
+endif()
+run(0 estimate ${shapes} --profile reports/p.json --format json)
+string(JSON first GET "${out}" results 0 section)
+if(NOT first STREQUAL "estimate")
+  message(FATAL_ERROR "estimate json: ${out}")
+endif()
+run(2 estimate ${shapes})
+run(2 estimate ${shapes} --profile missing.json)
+run(1 estimate ${shapes} --profile broken.json)
+run(1 estimate ${shapes} --profile validate.json)
+run(2 validate --workloads no-such-folder)
+
+# A damaged workload file is reported, not silently skipped.
+file(MAKE_DIRECTORY "${WORK}/badshapes")
+file(WRITE "${WORK}/badshapes/x.json" "{\"name\": \"x\"}")
+run(1 estimate --workloads badshapes --profile reports/p.json)
+
+# Saved and re-read reports must still say what passed.
+run(0 report validate.json)
+if(NOT out MATCHES "pass +attention_indexed")
+  message(FATAL_ERROR "validate report lost its results: ${out}")
+endif()
+run(0 report validate.json --format csv)
+if(NOT out MATCHES ",tolerance,result," OR NOT out MATCHES ",pass,")
+  message(FATAL_ERROR "validate CSV has no pass column: ${out}")
+endif()
+
+# Another machine's benchmark must be refused, not silently mixed in.
+file(READ "${WORK}/tensor.json" bench)
+string(REGEX REPLACE "\"model\": \"[^\"]*\"" "\"model\": \"some other processor\"" bench "${bench}")
+file(WRITE "${WORK}/foreign.json" "${bench}")
+run(2 estimate ${shapes} --profile reports/p.json --tensor foreign.json)
+run(2 estimate ${shapes} --profile reports/p.json --tensor validate.json)
+
+# A machine with too little memory is told so.
+file(READ "${WORK}/reports/p.json" small)
+string(REGEX REPLACE "\"total_bytes\": [0-9]+" "\"total_bytes\": 8000000000" small "${small}")
+file(WRITE "${WORK}/small.json" "${small}")
+run(0 estimate ${shapes} --profile small.json)
+if(NOT out MATCHES "DOES NOT FIT" OR NOT out MATCHES "does not fit in this machine")
+  message(FATAL_ERROR "no memory warning: ${out}")
+endif()

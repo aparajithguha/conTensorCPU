@@ -1,0 +1,10 @@
+Explain how a refrigerator keeps food cold, in plain words.
+Write a Python function that reads a CSV file of expenses and returns the total for each month.
+Here is a function: def area(w, h): return w + h . Find the bug, fix it and add two tests.
+A train leaves at 09:40 and travels 315 km at 90 km/h. When does it arrive? Show the steps.
+Draft a short, polite email asking a landlord to repair a leaking kitchen tap.
+Summarise the main differences between TCP and UDP and when to use each.
+Write a SQL query that lists the ten customers who spent the most last year, with their totals.
+Give me a simple weekly meal plan for two vegetarians, with a shopping list.
+Review this JavaScript and suggest improvements: for (var i = 0; i <= items.length; i++) { total = total + items[i].price; }
+Tell a short story about a lighthouse keeper who finds a message in a bottle.

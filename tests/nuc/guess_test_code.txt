@@ -1,0 +1,108 @@
+"""A small library catalogue: add books, lend them to members, and report what is overdue."""
+from dataclasses import dataclass
+from datetime import date, timedelta
+
+LOAN_DAYS = 14
+FINE_PER_DAY = 0.25
+MAX_LOANS = 5
+
+
+@dataclass
+class Book:
+    code: str
+    title: str
+    author: str
+    copies: int = 1
+
+
+@dataclass
+class Member:
+    number: int
+    name: str
+
+
+@dataclass
+class Loan:
+    book_code: str
+    member_number: int
+    due: date
+
+
+class Library:
+    def __init__(self):
+        self.books = {}
+        self.members = {}
+        self.loans = []
+
+    def add_book(self, code, title, author, copies=1):
+        if copies < 1:
+            raise ValueError("copies must be at least 1")
+        if code in self.books:
+            self.books[code].copies += copies
+        else:
+            self.books[code] = Book(code, title, author, copies)
+
+    def add_member(self, number, name):
+        if number in self.members:
+            raise ValueError(f"member {number} already exists")
+        self.members[number] = Member(number, name)
+
+    def copies_on_loan(self, code):
+        return sum(1 for loan in self.loans if loan.book_code == code)
+
+    def copies_free(self, code):
+        return self.books[code].copies - self.copies_on_loan(code)
+
+    def loans_of(self, number):
+        return [loan for loan in self.loans if loan.member_number == number]
+
+    def lend(self, code, number, today):
+        if code not in self.books:
+            raise KeyError(f"unknown book {code}")
+        if number not in self.members:
+            raise KeyError(f"unknown member {number}")
+        if self.copies_free(code) == 0:
+            raise RuntimeError(f"no free copy of {code}")
+        if len(self.loans_of(number)) >= MAX_LOANS:
+            raise RuntimeError(f"member {number} has too many loans")
+        loan = Loan(code, number, today + timedelta(days=LOAN_DAYS))
+        self.loans.append(loan)
+        return loan
+
+    def give_back(self, code, number, today):
+        for loan in self.loans:
+            if loan.book_code == code and loan.member_number == number:
+                self.loans.remove(loan)
+                late_days = max(0, (today - loan.due).days)
+                return late_days * FINE_PER_DAY
+        raise KeyError(f"member {number} does not have {code}")
+
+    def overdue(self, today):
+        late = [loan for loan in self.loans if loan.due < today]
+        return sorted(late, key=lambda loan: loan.due)
+
+    def report(self, today):
+        lines = []
+        for loan in self.overdue(today):
+            book = self.books[loan.book_code]
+            member = self.members[loan.member_number]
+            days = (today - loan.due).days
+            lines.append(f"{member.name}: {book.title} by {book.author}, {days} days late")
+        return "\n".join(lines) or "nothing is overdue"
+
+
+def main():
+    library = Library()
+    library.add_book("B1", "The Quiet Harbour", "M. Osei", copies=2)
+    library.add_book("B2", "Gardens in Winter", "L. Varga")
+    library.add_member(1, "Noor")
+    library.add_member(2, "Tomas")
+    start = date(2026, 1, 5)
+    library.lend("B1", 1, start)
+    library.lend("B2", 2, start + timedelta(days=3))
+    print(library.report(start + timedelta(days=20)))
+    print("fine:", library.give_back("B1", 1, start + timedelta(days=20)))
+
+
+if __name__ == "__main__":
+    main()

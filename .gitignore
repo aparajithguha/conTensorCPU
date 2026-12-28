@@ -1,0 +1,40 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python cache & bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Packaging & builds
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Testing & linting
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# OS & editor files
+.DS_Store
+.vscode/
+.idea/
+
+# Windows build
+build-win/
+
+# Third-party sources, fetched by scripts/fetch_ggml.sh
+third_party/
+
+# Local measurement results, logs and built packages
+reports*/
+*.zip
+*.log
+*.exe
+nuc-profile.json
