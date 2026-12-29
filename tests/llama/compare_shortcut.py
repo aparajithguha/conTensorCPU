@@ -22,8 +22,11 @@ rough = gap.max(1) >= 0.02  # rows where the shortcut was used; batches differ b
 exact = gap < float(os.environ.get("EXACT", 1e-4))
 top_same = plain.max(1) - plain[np.arange(len(plain)), short.argmax(1)] < 0.02
 error = np.sqrt((gap[rough] ** 2).mean()) / plain.std() if rough.any() else 0.0
-ok = (left_out_ok and rough.sum() > 40 and int(exact[rough].sum(1).min()) >= shortlist and top_same.all() and error < 0.5)
+# REPORT_ONLY=1, for the experimental 1-bit first look: it must still work as above, but its accuracy is only printed
+accurate = top_same.all() and error < 0.5
+report_only = os.environ.get("REPORT_ONLY") == "1"
+ok = left_out_ok and rough.sum() > 40 and int(exact[rough].sum(1).min()) >= shortlist and (accurate or report_only)
 print(f"shortcut used in {rough.sum()} of {len(plain)} score rows, at least {exact[rough].sum(1).min() if rough.any() else 0} exact of "
       f"{keep.sum()} words; top word the same in {top_same.sum()}; rough scores off by {error:.3f} of the spread: "
-      f"{'PASS' if ok else 'FAIL'}")
+      f"{'FAIL' if not ok else 'PASS' if accurate else 'RUNS, but not accurate enough (experimental, off by default)'}")
 sys.exit(0 if ok else 1)

@@ -126,8 +126,8 @@ This is an early project, tested on one PC.
 
 - One speed-up scores unlikely words only roughly. Switch it off with `ATE_SHORTCUT=0`.
 - These are tests on one PC, mostly with ten tasks or fewer. Longer chats and harder reasoning are not measured.
-- Qwen and Gemma support is the newest change and only part of the test set has been run on it. No speed has been
-  measured for them.
+- Qwen and Gemma support is the newest change. It has passed the tests on small stand-in models only, and no speed
+  has been measured for them.
 - There is no ready-made download yet.
 
 <details>

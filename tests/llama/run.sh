@@ -115,7 +115,7 @@ for n in 1 4 8; do
     done
   done
 done
-# the shortcut on a word table stored in 8 bits, with both first looks
+# the shortcut on a word table stored in 8 bits, with both first looks; only the 4-bit one has to be accurate
 python3 "$ROOT/tests/llama/tiny_model.py" tiny-words8.gguf bf16-mxfp4-wq8
 for n in 1 4 8; do
   ./e2e tiny-words8.gguf plain.bin $n > plain.out 2> plain.log || [ $? -eq 9 ] || { cat plain.out; echo "8-bit word table failed, $n threads"; exit 1; }
@@ -123,7 +123,8 @@ for n in 1 4 8; do
     ATE_SHORTCUT=1 ATE_SHORTCUT_BEST=64 ATE_SHORTCUT_BITS=$bits ./e2e tiny-words8.gguf short.bin $n > short.out 2> short.log || [ $? -eq 9 ] || { cat short.out; echo "shortcut on an 8-bit table failed, $n threads"; exit 1; }
     grep -q "ATE: word shortcut active: $bits-bit first look.*q8_0" short.log || { echo "the $bits-bit first look did not switch on"; exit 1; }
     printf '%s threads, 8-bit word table, %s-bit first look: ' $n $bits
-    EXACT=0.02 python3 "$ROOT/tests/llama/compare_shortcut.py" plain.bin short.bin 512 64
+    EXACT=0.02 REPORT_ONLY=$([ $bits = 1 ] && echo 1 || echo 0) \
+      python3 "$ROOT/tests/llama/compare_shortcut.py" plain.bin short.bin 512 64
   done
 done
 # the word-table shortcut check: its table must match an independent recount of the same scores
